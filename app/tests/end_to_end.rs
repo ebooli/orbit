@@ -120,7 +120,7 @@ fn a_whole_session() {
 
     let t = Instant::now();
     let child = Orbit::run(&dir, &["--background"]);
-    let o = Orbit { dir, child };
+    let o = Orbit { dir: dir.clone(), child };
     until("Orbit to start", 20_000, || window(MAIN).is_some());
     println!("RESULT ready after {:?}", t.elapsed());
     std::thread::sleep(Duration::from_millis(2500));
@@ -161,6 +161,11 @@ fn a_whole_session() {
     println!("RESULT open window back in place after {:?}", until("the window to return", 20_000, || place() == home));
     until("the choice to be remembered", 3000, || o.json("usage.json")["items"].as_object().is_some_and(|m| !m.is_empty()));
 
+    // Changing one's mind puts the window back where it had been.
+    std::thread::sleep(Duration::from_millis(1500));
+    o.tell(&["--undo"]);
+    until("the restore to be undone", 20_000, || (place().0, place().1) == (300, 250));
+
     // A second copy hands over to the first and exits.
     o.tell(&[]);
     until("the second copy to open the palette", 3000, || visible(PALETTE));
@@ -183,4 +188,30 @@ fn a_whole_session() {
 
     o.tell(&["--quit"]);
     until("Orbit to quit", 5000, || window(MAIN).is_none());
+
+    // The time machine noticed the layouts along the way.
+    let days: Vec<String> = std::fs::read_dir(dir.join("history")).unwrap().map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap()).collect();
+    println!("RESULT the time machine kept {} layouts", days.iter().map(|d| d.lines().count()).sum::<usize>());
+    assert!(days.iter().any(|d| d.contains("orbit-e2e")), "{days:?}");
+
+    // An app opening arranges the windows, and closing it puts them back.
+    let game = dir.join("orbit-e2e-game.exe");
+    std::fs::copy(testwin(), &game).unwrap();
+    let id = o.json("workspaces.json")["workspaces"][0]["id"].clone();
+    let when = serde_json::json!({ "app_opens": { "name": "Game", "exe": game, "aumid": null } });
+    let rule = serde_json::json!({ "triggers": [{ "id": "t", "when": when, "workspace": id, "put_back": true }] });
+    std::fs::write(dir.join("triggers.json"), rule.to_string()).unwrap();
+    let mut again = Kill(Orbit::run(&dir, &["--background"]));
+    until("Orbit to start again", 20_000, || window(MAIN).is_some());
+    std::thread::sleep(Duration::from_millis(2500));
+    let apart = place();
+    assert_ne!(apart, home);
+    let playing = Kill(Command::new(&game).args(["orbit-game", "500", "400", "300", "200"]).spawn().unwrap());
+    println!("RESULT trigger arranged the windows after {:?}", until("the trigger", 20_000, || place() == home));
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(playing);
+    println!("RESULT everything put back after {:?}", until("the windows to be put back", 20_000, || place() == apart));
+    o.tell(&["--quit"]);
+    until("Orbit to quit again", 5000, || window(MAIN).is_none());
+    let _ = again.0.wait();
 }

@@ -8,7 +8,11 @@ Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
 $docs = Join-Path $data 'Documents'
 New-Item -ItemType Directory -Force $docs | Out-Null
 'Budget.xlsx', 'Launch plan.docx', 'Meeting notes.txt' | ForEach-Object { Set-Content (Join-Path $docs $_) 'sample' }
-@{ folders = @($docs); browser_bookmarks = $false; recent_files = $false } | ConvertTo-Json | Set-Content -Encoding ascii (Join-Path $data 'settings.json')
+function Set-Look($style, $mode) {
+    @{ folders = @($docs); browser_bookmarks = $false; recent_files = $false; style = $style; mode = $mode } |
+        ConvertTo-Json | Set-Content -Encoding ascii (Join-Path $data 'settings.json')
+}
+Set-Look 'classic' 'dark'
 $env:ORBIT_DATA_DIR = $data
 
 function Save-Screen($name) {
@@ -37,3 +41,15 @@ Start-Process $Exe '--settings'
 Start-Sleep 3
 Save-Screen 'settings'
 Start-Process $Exe '--quit'
+foreach ($style in 'classic', 'glass', 'soft', 'liquid') {
+    foreach ($mode in 'dark', 'light') {
+        Start-Sleep 2
+        Set-Look $style $mode
+        Start-Process $Exe '--background'
+        Start-Sleep 3
+        Start-Process $Exe
+        Start-Sleep 2
+        Save-Screen "theme-$style-$mode"
+        Start-Process $Exe '--quit'
+    }
+}

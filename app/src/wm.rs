@@ -239,6 +239,58 @@ pub fn capture(installed: &[InstalledApp]) -> Workspace {
     Workspace { windows, monitors: mons, saved_at: now_secs(), ..Default::default() }
 }
 
+/// Every open window, on any virtual desktop.
+pub fn running() -> Vec<RunningWindow> {
+    Reader::default().read(true).into_iter().map(|s| s.run).collect()
+}
+
+/// One entry per open app, with names people recognise.
+pub fn running_apps(installed: &[InstalledApp]) -> Vec<AppRef> {
+    let mut out: Vec<AppRef> = Vec::new();
+    for w in running() {
+        if !out.iter().any(|a| matching::same_app(a, &w.app)) {
+            let mut app = w.app;
+            app.name = display_name(&app, &w.title, installed);
+            out.push(app);
+        }
+    }
+    out
+}
+
+/// Which app a window belongs to, its process, and when that process started.
+pub fn identify(hwnd: HWND) -> Option<(AppRef, u32, u64)> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return None;
+    }
+    let p = process_info(pid);
+    let aumid = shell::window_aumid(hwnd).or(p.aumid);
+    Some((AppRef { name: String::new(), exe: p.exe, aumid }, pid, started(pid)?))
+}
+
+/// When a process began, in seconds since 1970.
+pub fn started(pid: u32) -> Option<u64> {
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut c, mut a, mut b, mut d) = Default::default();
+        let r = GetProcessTimes(p, &mut c, &mut a, &mut b, &mut d);
+        let _ = CloseHandle(p);
+        r.ok()?;
+        Some((((c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64) / 10_000_000).saturating_sub(11_644_473_600))
+    }
+}
+
+/// When the person signed in, judged by the age of the desktop itself.
+pub fn session_started() -> Option<u64> {
+    if is_wine() {
+        return Some(now_secs());
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid)) };
+    started(pid)
+}
+
 fn window_rect(hwnd: HWND) -> Option<Rect> {
     let mut r = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut r).ok()? };
@@ -335,13 +387,15 @@ impl Report {
 pub struct Options {
     pub launch_missing: bool,
     pub reuse_arguments: bool,
+    /// Bring the workspace to the front when done. Off when something else is being used right now.
+    pub focus: bool,
     /// How long to wait for each launched app to show a window.
     pub launch_timeout: Duration,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { launch_missing: true, reuse_arguments: true, launch_timeout: Duration::from_secs(25) }
+        Self { launch_missing: true, reuse_arguments: true, focus: true, launch_timeout: Duration::from_secs(25) }
     }
 }
 
@@ -453,6 +507,7 @@ struct Pending {
 /// Restores a workspace. Blocks until every app has appeared or timed out, so call it from a
 /// worker thread. `progress` gets the number of windows done so far.
 pub fn restore(ws: &Workspace, installed: &[InstalledApp], opt: Options, progress: &dyn Fn(usize, usize)) -> Report {
+    let front = unsafe { GetForegroundWindow() };
     let mons = monitors();
     let map = geometry::map_monitors(&ws.monitors, &mons);
     let place = |w: &SavedWindow| -> Option<(Rect, Monitor)> {
@@ -592,7 +647,22 @@ pub fn restore(ws: &Workspace, installed: &[InstalledApp], opt: Options, progres
             }
         }
     }
-    restack(&placed);
+    if opt.focus {
+        restack(&placed);
+    } else {
+        unsafe {
+            let now = GetForegroundWindow();
+            if now != front && IsWindow(Some(front)).as_bool() {
+                // Only the program in front may hand the focus on, so act as part of it for a moment.
+                let (me, them) = (GetCurrentThreadId(), GetWindowThreadProcessId(now, None));
+                let joined = !IsHungAppWindow(now).as_bool() && AttachThreadInput(me, them, true).as_bool();
+                let _ = SetForegroundWindow(front);
+                if joined {
+                    let _ = AttachThreadInput(me, them, false);
+                }
+            }
+        }
+    }
     Report {
         workspace: ws.name.clone(),
         windows: ws.windows.iter().zip(result).map(|(w, o)| (w.app.name.clone(), o.unwrap_or(Outcome::NoWindow))).collect(),

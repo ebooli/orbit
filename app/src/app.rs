@@ -1,21 +1,28 @@
 //! Windows, messages and the actions behind every button.
+use crate::ai::{self, Do};
 use crate::gfx::*;
 use crate::icons::Icons;
 use crate::index::Indexer;
-use crate::palette::{self, Palette};
+use crate::palette::{self, Ask as Question, AskState, Palette};
 use crate::settings::{self, Page, SettingsView};
 use crate::tray::{self, WM_TRAY};
 use crate::ui::*;
 use crate::util::*;
-use crate::{shell, wm};
-use orbit_core::config::Settings;
+use crate::recorder::{self, Ask, Got};
+use crate::{look, shell, wm};
+use orbit_core::ai::{looks_like_key, question, Context, Reply};
+use orbit_core::config::{Mode, Settings, Style};
 use orbit_core::hotkey::Hotkey;
 use orbit_core::model::*;
 use orbit_core::search::Usage;
+use orbit_core::history::Snapshot;
+use orbit_core::matching::same_app;
 use orbit_core::store;
+use orbit_core::triggers::{MonitorWatch, Trigger, TriggerFile, When};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
@@ -27,6 +34,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::Ime::*;
@@ -37,6 +45,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WM_WAKE: u32 = WM_APP + 2;
 const TIMER_TRIM: usize = 1;
 const TIMER_TOAST: usize = 2;
+const TIMER_SNAP: usize = 3;
+const TIMER_TRIGGER: usize = 4;
+const TIMER_DISPLAY: usize = 5;
+const TIMER_SAVE: usize = 6;
+/// The time machine never looks more often than this.
+const SNAP_EVERY: Duration = Duration::from_secs(20);
 const HOTKEY_ID: i32 = 1;
 const FALLBACK_HOTKEY: &str = "Ctrl+Shift+Space";
 pub const MAIN_CLASS: PCWSTR = w!("OrbitMain");
@@ -57,13 +71,32 @@ pub enum Action {
     Restore(String),
     Rename(String, String),
     Delete(String),
-    UndoDelete,
+    Undo,
+    UndoRestore,
+    SaveSnapshot(Box<Snapshot>),
+    RestoreSnapshot(Box<Snapshot>),
+    RestoreOffer,
+    GoTo(u64),
+    LoadHistory,
+    ForgetHistory,
+    TimeMachine,
+    AiPage,
+    PasteKey,
+    RemoveKey,
+    CheckKey,
+    Ask(String),
+    AskDone,
+    RunSteps,
+    LoadRunning,
+    TriggersChanged,
+    ShowWorkspaces,
     MinimizeOthers(String, bool),
     RemoveWindow(String, usize),
     AddFolder,
     RemoveFolder(usize),
     RemoveSite(usize),
     SettingsChanged,
+    AppearanceChanged,
     Recording(bool),
     SetHotkey(Hotkey),
     Autostart(bool),
@@ -73,7 +106,12 @@ pub enum Action {
 pub struct Toast {
     pub text: String,
     pub details: Vec<String>,
-    pub undo: Option<(usize, Workspace)>,
+    pub undo: Option<Undo>,
+}
+
+pub enum Undo {
+    Delete(usize, Workspace),
+    Restore,
 }
 
 /// Everything both windows can see.
@@ -89,6 +127,25 @@ pub struct Shared {
     pub hotkey_ok: bool,
     pub autostart: bool,
     pub backdrop: bool,
+    /// Whether the theme is light right now.
+    pub light: bool,
+    /// Loaded only while the time machine page is in use.
+    pub history: Option<Rc<Vec<Snapshot>>>,
+    pub triggers: TriggerFile,
+    pub running: Vec<AppRef>,
+    /// The layout from before the PC restarted, until it is used.
+    pub offer: Option<Snapshot>,
+    /// The layout from before the last restore.
+    pub undo: Option<Workspace>,
+    pub ai_key: bool,
+    /// The outcome of the last thing done with the API key.
+    pub ai_note: Option<Result<String, String>>,
+}
+
+impl Shared {
+    pub fn ai_ready(&self) -> bool {
+        self.settings.ai && self.ai_key
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -116,14 +173,39 @@ enum Ev {
     Wake,
     Timer(usize),
     Command(String),
+    /// Another program's window came forward, moved or was minimized.
+    Window(isize, bool),
+    Display,
+    Colors,
+    Ending(bool),
 }
 
 /// Results from worker threads.
 enum Job {
     Progress(usize, usize),
-    Restored(wm::Report),
+    Restored(wm::Report, Workspace, How),
+    History(Got),
+    Ended(u32),
+    /// An answer, with the number of the question it belongs to and that question itself.
+    Answer(u32, serde_json::Value, Context, Result<Reply, String>),
+    Checked(Result<(), String>),
     Folder(String),
     Failed(String, String),
+}
+
+/// Why a restore is happening, which decides how it ends.
+#[derive(Clone)]
+enum How {
+    Asked,
+    /// Undoing, or returning to the earlier layout once an app has closed.
+    Back,
+    /// Started by a trigger, with the process to wait for before putting things back.
+    Trigger(Option<(u32, AppRef)>),
+}
+
+struct Pending {
+    trigger: Trigger,
+    process: Option<(u32, AppRef)>,
 }
 
 struct View {
@@ -140,8 +222,19 @@ impl View {
         View { hwnd: HWND::default(), surface: None, ui: UiState::default(), input: Input::default(), visible: false, dirty: false }
     }
     fn dpi(&self) -> u32 {
-        unsafe { GetDpiForWindow(self.hwnd) }.max(96)
+        scaled_dpi(self.hwnd)
     }
+}
+
+/// The size setting works by pretending the monitor has a different scale.
+static ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+
+fn zoomed(dpi: u32) -> u32 {
+    dpi * ZOOM.load(std::sync::atomic::Ordering::Relaxed) / 100
+}
+
+fn scaled_dpi(hwnd: HWND) -> u32 {
+    zoomed(unsafe { GetDpiForWindow(hwnd) }.max(96))
 }
 
 pub struct App {
@@ -157,6 +250,24 @@ pub struct App {
     tx: Sender<Job>,
     previous: HWND,
     quit: bool,
+    recorder: Sender<Ask>,
+    /// The conversation with the AI helper so far, and the number of the latest question.
+    chat: Vec<serde_json::Value>,
+    asked: u32,
+    /// Steps still to run. Restores take time, so each waits for the one before.
+    todo: VecDeque<Do>,
+    save_due: bool,
+    snap_waiting: bool,
+    last_snap: Option<Instant>,
+    /// Windows is shutting down, so closing windows are not a new layout.
+    ending: bool,
+    began: u64,
+    displays: MonitorWatch,
+    pending: Vec<Pending>,
+    /// Processes already checked against the triggers.
+    known: HashSet<u32>,
+    /// Layouts to return to when a process ends.
+    returns: Vec<(u32, AppRef, Workspace)>,
 }
 
 thread_local! {
@@ -216,6 +327,22 @@ fn windows_allows_transparency() -> bool {
             HKEY_CURRENT_USER,
             w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
             w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut _ as _),
+            Some(&mut n),
+        );
+    }
+    v != 0
+}
+
+fn windows_is_light() -> bool {
+    let (mut v, mut n) = (0u32, 4u32);
+    unsafe {
+        let _ = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
             RRF_RT_REG_DWORD,
             None,
             Some(&mut v as *mut _ as _),
@@ -292,7 +419,7 @@ impl App {
         }
     }
 
-    fn toast(&mut self, text: &str, details: Vec<String>, undo: Option<(usize, Workspace)>) {
+    fn toast(&mut self, text: &str, details: Vec<String>, undo: Option<Undo>) {
         // Someone looking at the settings window sees it there; otherwise only problems interrupt.
         if !self.settings_view.visible && !details.is_empty() {
             tray::notify(self.main, text, &details.join("\n"));
@@ -305,10 +432,34 @@ impl App {
     }
 
     fn apply_appearance(&mut self) {
-        let on = self.sh.settings.transparency && windows_allows_transparency();
+        let s = &self.sh.settings;
+        let on = s.transparency && s.style != Style::Soft && windows_allows_transparency();
+        let light = match s.mode {
+            Mode::Dark => false,
+            Mode::Light => true,
+            Mode::System => windows_is_light(),
+        };
+        if light != self.sh.light {
+            tray::dark_menus(!light);
+        }
+        self.sh.light = light;
+        let corner = if s.corners < 0.25 { DWMWCP_DONOTROUND } else if s.corners < 0.75 { DWMWCP_ROUNDSMALL } else { DWMWCP_ROUND };
+        attr(self.palette_view.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, corner.0);
+        for h in [self.palette_view.hwnd, self.settings_view.hwnd] {
+            if !h.is_invalid() {
+                attr(h, DWMWA_USE_IMMERSIVE_DARK_MODE, !light as i32);
+            }
+        }
+        let zoom = (s.zoom.clamp(0.8, 1.6) * 100.0).round() as u32;
+        if ZOOM.swap(zoom, std::sync::atomic::Ordering::Relaxed) != zoom {
+            self.fit_settings();
+        }
         let a = set_backdrop(self.palette_view.hwnd, on, DWMSBT_TRANSIENTWINDOW);
         if !self.settings_view.hwnd.is_invalid() {
-            set_backdrop(self.settings_view.hwnd, on, DWMSBT_MAINWINDOW);
+            let blurred = set_backdrop(self.settings_view.hwnd, on, DWMSBT_MAINWINDOW);
+            // Without the blur, the title bar takes the colour of the window below it.
+            let c = Theme::new(&self.sh.settings, light, false).panel.map(|v| (v * 255.0).round() as u32);
+            attr(self.settings_view.hwnd, DWMWA_CAPTION_COLOR, if blurred && on { 0xFFFF_FFFF } else { c[2] << 16 | c[1] << 8 | c[0] });
         }
         self.sh.backdrop = a;
         // Before Windows 11 there is no blur to ask for, so the whole palette is made faintly clear.
@@ -325,6 +476,22 @@ impl App {
         }
         self.palette_view.dirty = true;
         self.settings_view.dirty = true;
+    }
+
+    /// Gives the settings window the size its content needs at the current scale.
+    fn fit_settings(&mut self) {
+        let h = self.settings_view.hwnd;
+        if h.is_invalid() || unsafe { IsZoomed(h) }.as_bool() {
+            return;
+        }
+        let k = self.settings_view.dpi() as f32 / 96.0;
+        unsafe {
+            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi);
+            let a = mi.rcWork;
+            let (w, ht) = (((1000.0 * k) as i32).min(a.right - a.left), ((710.0 * k) as i32).min(a.bottom - a.top));
+            let _ = SetWindowPos(h, None, a.left + (a.right - a.left - w) / 2, a.top + (a.bottom - a.top - ht) / 2, w, ht, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
 
     fn register_hotkey(&mut self) -> bool {
@@ -359,11 +526,11 @@ impl App {
             let _ = GetMonitorInfoW(mon, &mut mi);
             let (mut dx, mut dy) = (96, 96);
             let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            let k = dx as f32 / 96.0;
+            let k = zoomed(dx) as f32 / 96.0;
             let (pw, ph) = ((palette::W * k).round() as i32, (palette::H * k).round() as i32);
             let a = mi.rcWork;
             let x = a.left + (a.right - a.left - pw) / 2;
-            let y = a.top + ((a.bottom - a.top - ph) as f32 * 0.36) as i32;
+            let y = a.top + ((a.bottom - a.top - ph) as f32 * if self.sh.settings.centered { 0.5 } else { 0.36 }) as i32;
             let h = self.palette_view.hwnd;
             // Twice, because the first move can cross to a monitor with a different scale.
             for _ in 0..2 {
@@ -424,14 +591,11 @@ impl App {
                     return;
                 };
                 self.settings_view.hwnd = h;
-                attr(h, DWMWA_USE_IMMERSIVE_DARK_MODE, 1i32);
-                let k = self.settings_view.dpi() as f32 / 96.0;
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi);
-                let a = mi.rcWork;
-                let (w, ht) = (((980.0 * k) as i32).min(a.right - a.left), ((690.0 * k) as i32).min(a.bottom - a.top));
-                let _ = SetWindowPos(h, None, a.left + (a.right - a.left - w) / 2, a.top + (a.bottom - a.top - ht) / 2, w, ht, SWP_NOZORDER | SWP_NOACTIVATE);
+                self.fit_settings();
                 self.apply_appearance();
+            }
+            if !self.settings_view.visible {
+                self.settings.shown();
             }
             let h = self.settings_view.hwnd;
             self.settings_view.visible = true;
@@ -458,7 +622,7 @@ impl App {
     fn frame(&mut self, which: Which) {
         let animate = self.sh.settings.animations && windows_animates();
         let see_through = self.sh.backdrop && self.sh.settings.transparency;
-        let theme = Theme::new(&self.sh.settings, see_through);
+        let theme = Theme::new(&self.sh.settings, self.sh.light, see_through);
         let v = match which {
             Which::Palette => &mut self.palette_view,
             Which::Settings => &mut self.settings_view,
@@ -481,18 +645,23 @@ impl App {
         let k = dpi as f32 / 96.0;
         let busy = v.input.pressed || v.input.released || v.input.wheel != 0.0 || !v.input.keys.is_empty() || !v.input.chars.is_empty();
         v.dirty = false;
-        v.ui.begin(animate);
+        v.ui.begin(animate, self.sh.settings.motion.clamp(0.25, 4.0));
         let mut acts = Vec::new();
-        let drawn = surface.paint(&self.gfx, theme.panel, |p| {
+        let all = R::new(0.0, 0.0, w as f32 / k, h as f32 / k);
+        let edge = 8.0 * self.sh.settings.corners.clamp(0.0, 1.0);
+        let behind = |p: &Painter| {
+            look::background(p, all, 0.0, &theme);
+            match which {
+                Which::Palette => look::window_edge(p, all, edge, &theme),
+                Which::Settings => look::sidebar(p, R::new(0.0, 0.0, settings::NAV, all.h), &theme),
+            }
+        };
+        let drawn = surface.paint(&self.gfx, &theme.background_key(), behind, |p| {
             let mut ui = Ui { p, i: &mut v.input, s: &mut v.ui, t: theme, view: None };
             acts = match which {
                 Which::Palette => self.palette.frame(&mut ui, &self.sh),
                 Which::Settings => self.settings.frame(&mut ui, &mut self.sh, (w as f32 / k, h as f32 / k)),
             };
-            if which == Which::Palette {
-                p.group(1.0, 0.0, 0.0);
-                p.stroke(R::new(0.0, 0.0, w as f32 / k, h as f32 / k), 8.0, 1.0, theme.line);
-            }
         });
         v.ui.end(&mut v.input);
         // A click or key changes state while the frame is being drawn, so draw once more.
@@ -532,6 +701,286 @@ impl App {
         // Orbit's own windows never belong to a workspace.
         ws.windows.retain(|w| !w.app.exe.is_empty() || w.app.aumid.is_some());
         ws
+    }
+
+    fn new_id() -> String {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        format!("{nanos:x}")
+    }
+
+    fn options(&self) -> wm::Options {
+        wm::Options { launch_missing: self.sh.settings.launch_missing, reuse_arguments: self.sh.settings.reuse_arguments, ..Default::default() }
+    }
+
+    /// Restores a layout on a worker thread. The layout it replaces comes back with the result.
+    fn restore(&mut self, ws: Workspace, opt: wm::Options, how: How) {
+        if self.sh.restoring.is_some() {
+            return;
+        }
+        if matches!(how, How::Asked) {
+            // Choosing a layout by hand outranks whatever a trigger meant to put back.
+            self.returns.clear();
+        }
+        let installed = self.sh.indexer.get().installed.clone();
+        self.sh.restoring = Some((0, ws.windows.len()));
+        self.sh.restoring_id = Some(ws.id.clone()).filter(|i| !i.is_empty());
+        let (tx, main) = (self.tx.clone(), self.main.0 as isize);
+        std::thread::spawn(move || {
+            com_init();
+            let before = wm::capture(&installed);
+            let report = wm::restore(&ws, &installed, opt, &|d, t| {
+                let _ = tx.send(Job::Progress(d, t));
+                wake(main);
+            });
+            let _ = tx.send(Job::Restored(report, before, how));
+            wake(main);
+        });
+    }
+
+    fn restored(&mut self, r: wm::Report, mut before: Workspace, how: How) {
+        self.sh.restoring = None;
+        self.sh.restoring_id = None;
+        tray::set_tip(self.main, &self.tip());
+        before.name = "The earlier layout".into();
+        match how {
+            How::Asked => {
+                self.sh.undo = Some(before);
+                self.toast(&r.headline(), r.problems(), Some(Undo::Restore));
+            }
+            // Nobody is waiting for these two, so they never interrupt.
+            How::Back => self.toast(&r.headline(), vec![], None),
+            How::Trigger(process) => {
+                self.sh.undo = Some(before.clone());
+                self.toast(&r.headline(), vec![], Some(Undo::Restore));
+                if let Some((pid, app)) = process {
+                    before.windows.retain(|w| !same_app(&w.app, &app));
+                    self.returns.push((pid, app, before));
+                    let (tx, main) = (self.tx.clone(), self.main.0 as isize);
+                    std::thread::spawn(move || unsafe {
+                        if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                            WaitForSingleObject(p, INFINITE);
+                            let _ = CloseHandle(p);
+                            let _ = tx.send(Job::Ended(pid));
+                            wake(main);
+                        }
+                    });
+                }
+            }
+        }
+        self.schedule_snapshot(Duration::from_secs(3));
+        self.advance();
+    }
+
+    fn ask(&mut self, text: String) {
+        self.asked += 1;
+        self.palette.ask = Some(Question::new(text.clone()));
+        self.palette_view.dirty = true;
+        if self.chat.len() > 20 {
+            self.chat.clear();
+        }
+        let installed = self.sh.indexer.get().installed.clone();
+        let workspaces = self.sh.workspaces.workspaces.iter().map(|w| w.name.clone()).collect();
+        let (titles, model, dir, mut chat, n) = (self.sh.settings.ai_titles, self.sh.settings.ai_model, self.dir.clone(), self.chat.clone(), self.asked);
+        let (tx, main) = (self.tx.clone(), self.main.0 as isize);
+        std::thread::spawn(move || {
+            com_init();
+            let context = ai::context(&installed, workspaces, titles);
+            let q = question(&context, &text);
+            chat.push(q.clone());
+            let r = ai::ask(&dir, model, &chat);
+            let _ = tx.send(Job::Answer(n, q, context, r));
+            wake(main);
+        });
+    }
+
+    fn answered(&mut self, n: u32, q: serde_json::Value, c: Context, r: Result<Reply, String>) {
+        // The question may have been cancelled or replaced in the meantime.
+        if n != self.asked {
+            return;
+        }
+        let Some(ask) = &mut self.palette.ask else { return };
+        ask.since = Instant::now();
+        ask.sent = format!("Sent: {}.", c.summary());
+        ask.state = match r {
+            Ok(r) => {
+                ask.sent += &format!(" Used {} tokens.", r.tokens);
+                self.chat.extend([q, r.turn]);
+                AskState::Ready { reply: r.answer.reply, steps: ai::plan(&r.answer.steps, &c, &self.sh) }
+            }
+            Err(e) => AskState::Failed(e),
+        };
+        self.palette_view.dirty = true;
+    }
+
+    fn end_chat(&mut self) {
+        self.asked += 1;
+        self.chat.clear();
+        self.palette.ask = None;
+    }
+
+    /// Runs the steps the person agreed to.
+    fn run_steps(&mut self) {
+        let Some(AskState::Ready { steps, .. }) = self.palette.ask.take().map(|a| a.state) else { return };
+        self.end_chat();
+        let steps: Vec<Do> = steps.into_iter().filter(|s| s.on).filter_map(|s| s.what).collect();
+        if let [Do::Search(text)] = &steps[..] {
+            self.palette.query = text.clone();
+            self.palette_view.ui.put_caret_at_end(id("palette-query"), text);
+            self.palette.refresh(&self.sh);
+            self.palette_view.dirty = true;
+            return;
+        }
+        self.hide_palette(true);
+        self.todo.extend(steps);
+        self.advance();
+    }
+
+    fn advance(&mut self) {
+        while self.sh.restoring.is_none() {
+            let Some(step) = self.todo.pop_front() else { return };
+            match step {
+                Do::Open(t) => self.act(Action::Open(t)),
+                Do::Place(w) => {
+                    // Windows placed one after another belong to one arrangement.
+                    let mut windows = vec![w];
+                    while let Some(Do::Place(w)) = self.todo.front() {
+                        windows.push(w.clone());
+                        self.todo.pop_front();
+                    }
+                    let ws = Workspace { name: "Your new layout".into(), monitors: wm::monitors(), windows, ..Default::default() };
+                    self.restore(ws, wm::Options { launch_missing: true, ..self.options() }, How::Asked);
+                }
+                Do::Restore(name) => {
+                    if let Some(w) = self.sh.workspaces.workspaces.iter().find(|w| w.name.eq_ignore_ascii_case(&name)) {
+                        let i = w.id.clone();
+                        self.act(Action::Restore(i));
+                    }
+                }
+                Do::Save(name) => self.act(Action::Save(name)),
+                Do::GoBack(at) => {
+                    // The layout is read from disk first, so whatever comes next has to wait for it.
+                    self.act(Action::GoTo(at));
+                    return;
+                }
+                Do::Trigger { app, workspace, put_back } => {
+                    if let Some(w) = self.sh.workspaces.workspaces.iter().find(|w| w.name.eq_ignore_ascii_case(&workspace)) {
+                        let when = When::AppOpens(app);
+                        self.sh.triggers.triggers.retain(|t| t.when != when);
+                        self.sh.triggers.triggers.push(Trigger { id: Self::new_id(), when, workspace: w.id.clone(), put_back, enabled: true });
+                        self.act(Action::TriggersChanged);
+                    }
+                }
+                Do::Look { style, mode, accent } => {
+                    let s = &mut self.sh.settings;
+                    s.style = style.unwrap_or(s.style);
+                    s.mode = mode.unwrap_or(s.mode);
+                    s.accent = accent.unwrap_or(std::mem::take(&mut s.accent));
+                    self.act(Action::AppearanceChanged);
+                }
+                Do::Search(text) => self.show_palette(Some(&text)),
+            }
+        }
+    }
+
+    fn timer(&self, id: usize, after: Duration) {
+        unsafe { SetTimer(Some(self.main), id, after.as_millis() as u32, None) };
+    }
+
+    /// Plans one look at the windows. Asking again while one is planned changes nothing, so a
+    /// busy minute costs no more than a quiet one.
+    fn schedule_snapshot(&mut self, after: Duration) {
+        if self.snap_waiting || self.ending || !self.sh.settings.time_machine {
+            return;
+        }
+        self.snap_waiting = true;
+        let rest = self.last_snap.map_or(Duration::ZERO, |t| SNAP_EVERY.saturating_sub(t.elapsed()));
+        self.timer(TIMER_SNAP, after.max(rest));
+    }
+
+    fn snapshot(&mut self) {
+        self.snap_waiting = false;
+        if self.sh.restoring.is_some() {
+            self.schedule_snapshot(Duration::from_secs(5));
+        } else if !self.ending && self.sh.settings.time_machine {
+            self.last_snap = Some(Instant::now());
+            let _ = self.recorder.send(Ask::Snap(self.sh.indexer.get().installed.clone()));
+            if self.sh.history.is_some() {
+                let _ = self.recorder.send(Ask::Load);
+            }
+        }
+    }
+
+    /// A window came forward: if its app has only just started, a trigger may be waiting for it.
+    fn check_triggers(&mut self, hwnd: isize) {
+        if !self.sh.triggers.watches_apps() {
+            return;
+        }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(HWND(hwnd as _), Some(&mut pid)) };
+        if pid == 0 || self.known.contains(&pid) {
+            return;
+        }
+        let Some((app, pid, started)) = wm::identify(HWND(hwnd as _)) else { return };
+        if self.known.len() > 2000 {
+            self.known.clear();
+        }
+        self.known.insert(pid);
+        // Apps that Orbit itself is opening for a workspace are not somebody starting an app.
+        if started < self.began || self.sh.restoring.is_some() {
+            return;
+        }
+        if let Some(t) = self.sh.triggers.for_app(&app).cloned() {
+            let process = t.put_back.then_some((pid, app));
+            self.pending.push(Pending { trigger: t, process });
+            self.timer(TIMER_TRIGGER, Duration::from_millis(2500));
+        }
+    }
+
+    fn fire(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        if self.sh.restoring.is_some() {
+            self.timer(TIMER_TRIGGER, Duration::from_secs(2));
+            return;
+        }
+        let p = self.pending.remove(0);
+        if let Some(n) = self.find(&p.trigger.workspace) {
+            let mut ws = self.sh.workspaces.workspaces[n].clone();
+            // Minimizing would hide the very app that was just opened.
+            ws.minimize_others = false;
+            let opt = wm::Options { focus: false, ..self.options() };
+            self.restore(ws, opt, How::Trigger(p.process));
+        }
+        if !self.pending.is_empty() {
+            self.timer(TIMER_TRIGGER, Duration::from_secs(2));
+        }
+    }
+
+    fn history(&mut self, g: Got) {
+        match g {
+            Got::All(v) => {
+                if self.settings_view.visible {
+                    self.sh.history = Some(Rc::new(v));
+                }
+            }
+            Got::Moment(_, Some(s)) => self.act(Action::RestoreSnapshot(Box::new(s))),
+            Got::Moment(t, None) => {
+                self.todo.clear();
+                self.toast("Nothing remembered from then", vec![format!("Orbit has no window layout from around {}, {}.", clock(t), day_name(t))], None)
+            }
+            Got::Restart(s) => {
+                let n = crate::map::plural(s.windows.len(), "window");
+                tray::notify(self.main, "Pick up where you left off?", &format!("{n} from before the restart can be put back. Click here to choose."));
+                self.sh.offer = Some(s);
+            }
+            Got::Forgotten => {
+                self.sh.history = Some(Rc::default());
+                self.sh.offer = None;
+                self.toast("Everything was forgotten", vec![], None);
+            }
+            Got::Failed(e) => self.toast("The time machine could not save", vec![e], None),
+        }
     }
 
     fn act(&mut self, a: Action) {
@@ -583,8 +1032,7 @@ impl App {
                         *old = ws.clone();
                     }
                     None => {
-                        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-                        ws.id = format!("{nanos:x}");
+                        ws.id = Self::new_id();
                         self.sh.workspaces.workspaces.insert(0, ws.clone());
                     }
                 }
@@ -611,25 +1059,92 @@ impl App {
                 }
             }
             Action::Restore(i) => {
-                if self.sh.restoring.is_some() {
-                    return;
+                if let Some(n) = self.find(&i) {
+                    let ws = self.sh.workspaces.workspaces[n].clone();
+                    self.restore(ws, self.options(), How::Asked);
                 }
-                let Some(n) = self.find(&i) else { return };
-                let ws = self.sh.workspaces.workspaces[n].clone();
-                let installed = self.sh.indexer.get().installed.clone();
-                let opt = wm::Options { launch_missing: self.sh.settings.launch_missing, reuse_arguments: self.sh.settings.reuse_arguments, ..Default::default() };
-                self.sh.restoring = Some((0, ws.windows.len()));
-                self.sh.restoring_id = Some(i);
-                let (tx, main) = (self.tx.clone(), self.main.0 as isize);
+            }
+            Action::UndoRestore => {
+                if self.sh.restoring.is_none() {
+                    if let Some(ws) = self.sh.undo.take() {
+                        self.returns.clear();
+                        // Apps the restore opened stay open: closing them could lose work.
+                        self.restore(ws, wm::Options { launch_missing: false, ..self.options() }, How::Back);
+                    }
+                }
+            }
+            Action::RestoreSnapshot(s) => {
+                let name = format!("{}, {}", clock(s.at), day_name(s.at));
+                self.restore(s.into_workspace(&name), self.options(), How::Asked);
+            }
+            Action::RestoreOffer => {
+                if let Some(s) = self.sh.offer.take() {
+                    self.act(Action::RestoreSnapshot(Box::new(s)));
+                }
+            }
+            Action::SaveSnapshot(s) => {
+                let name = format!("{}, {}", day_name(s.at), clock(s.at));
+                let mut ws = s.into_workspace(&name);
+                ws.id = Self::new_id();
+                self.sh.workspaces.workspaces.insert(0, ws);
+                self.save_workspaces();
+                self.toast(&format!("Saved {name} to your workspaces"), vec![], None);
+            }
+            Action::GoTo(t) => {
+                let _ = self.recorder.send(Ask::Go(t));
+            }
+            Action::LoadHistory => {
+                let _ = self.recorder.send(Ask::Load);
+            }
+            Action::ForgetHistory => {
+                let _ = self.recorder.send(Ask::Forget);
+            }
+            Action::TimeMachine => {
+                self.hide_palette(false);
+                self.show_settings(Some(Page::TimeMachine));
+            }
+            Action::AiPage => {
+                self.hide_palette(false);
+                self.show_settings(Some(Page::Ai));
+            }
+            Action::PasteKey => {
+                let text = crate::clipboard::get().unwrap_or_default();
+                let key = text.trim();
+                self.sh.ai_note = Some(if !looks_like_key(key) {
+                    Err("The clipboard does not hold an API key. Copy one that starts with sk-ant-, then try again.".into())
+                } else {
+                    ai::save_key(&self.dir, key).map(|_| "Testing the key".to_string())
+                });
+                self.sh.ai_key = ai::has_key(&self.dir);
+                if let Some(Ok(_)) = &self.sh.ai_note {
+                    // The clipboard may be synced or kept in a history, so the key should not linger there.
+                    crate::clipboard::set("");
+                    self.act(Action::CheckKey);
+                }
+            }
+            Action::RemoveKey => {
+                self.sh.ai_note = ai::remove_key(&self.dir).err().map(Err);
+                self.sh.ai_key = ai::has_key(&self.dir);
+            }
+            Action::CheckKey => {
+                self.sh.ai_note = Some(Ok("Testing the key".into()));
+                let (tx, main, dir, model) = (self.tx.clone(), self.main.0 as isize, self.dir.clone(), self.sh.settings.ai_model);
                 std::thread::spawn(move || {
-                    com_init();
-                    let report = wm::restore(&ws, &installed, opt, &|d, t| {
-                        let _ = tx.send(Job::Progress(d, t));
-                        wake(main);
-                    });
-                    let _ = tx.send(Job::Restored(report));
+                    let _ = tx.send(Job::Checked(ai::check(&dir, model)));
                     wake(main);
                 });
+            }
+            Action::Ask(text) => self.ask(text),
+            Action::AskDone => self.end_chat(),
+            Action::RunSteps => self.run_steps(),
+            Action::LoadRunning => self.sh.running = wm::running_apps(&self.sh.indexer.get().installed),
+            Action::TriggersChanged => self.write("triggers.json", |a| store::save(&a.dir.join("triggers.json"), &a.sh.triggers)),
+            Action::ShowWorkspaces => self.settings.go(Page::Workspaces),
+            Action::AppearanceChanged => {
+                self.apply_appearance();
+                // Dragging a slider would otherwise write the file many times a second.
+                self.save_due = true;
+                self.timer(TIMER_SAVE, Duration::from_millis(500));
             }
             Action::Rename(i, name) => {
                 if let Some(n) = self.find(&i) {
@@ -642,16 +1157,18 @@ impl App {
                     let ws = self.sh.workspaces.workspaces.remove(n);
                     self.save_workspaces();
                     let text = format!("Deleted {}", ws.name);
-                    self.toast(&text, vec![], Some((n, ws)));
+                    self.toast(&text, vec![], Some(Undo::Delete(n, ws)));
                 }
             }
-            Action::UndoDelete => {
-                if let Some((n, ws)) = self.sh.toast.take().and_then(|t| t.undo) {
+            Action::Undo => match self.sh.toast.take().and_then(|t| t.undo) {
+                Some(Undo::Delete(n, ws)) => {
                     let list = &mut self.sh.workspaces.workspaces;
                     list.insert(n.min(list.len()), ws);
                     self.save_workspaces();
                 }
-            }
+                Some(Undo::Restore) => self.act(Action::UndoRestore),
+                None => {}
+            },
             Action::MinimizeOthers(i, on) => {
                 if let Some(n) = self.find(&i) {
                     self.sh.workspaces.workspaces[n].minimize_others = on;
@@ -732,6 +1249,7 @@ impl App {
         match verb {
             "settings" => self.show_settings(None),
             "quit" => self.quit = true,
+            "undo" => self.act(Action::UndoRestore),
             "background" => {}
             "save" if !rest.is_empty() => self.act(Action::Save(rest.into())),
             "restore" => match self.sh.workspaces.workspaces.iter().find(|w| w.name.eq_ignore_ascii_case(rest)).map(|w| w.id.clone()) {
@@ -814,7 +1332,7 @@ impl App {
                 }
             }
             Ev::Tray(m) => match m {
-                WM_LBUTTONUP => self.show_palette(None),
+                WM_LBUTTONUP | NIN_BALLOONUSERCLICK => self.show_palette(None),
                 WM_CONTEXTMENU => match tray::menu(self.main, &self.sh.workspaces.workspaces, &self.sh.settings.hotkey) {
                     Some(tray::Choice::Palette) => self.show_palette(None),
                     Some(tray::Choice::Save) => self.show_palette(Some("save ")),
@@ -844,7 +1362,40 @@ impl App {
                 }
                 self.trim();
             }
-            Ev::Timer(_) => {}
+            Ev::Timer(i) => {
+                unsafe {
+                    let _ = KillTimer(Some(self.main), i);
+                }
+                match i {
+                    TIMER_SNAP => self.snapshot(),
+                    TIMER_TRIGGER => self.fire(),
+                    TIMER_SAVE if self.save_due => {
+                        self.save_due = false;
+                        self.save_settings();
+                    }
+                    TIMER_DISPLAY => {
+                        let n = wm::monitors().len();
+                        if self.displays.changed(n) {
+                            if let Some(t) = self.sh.triggers.for_monitors(n).cloned() {
+                                self.pending.push(Pending { trigger: t, process: None });
+                                self.fire();
+                            }
+                        }
+                        self.schedule_snapshot(Duration::from_secs(5));
+                    }
+                    _ => {}
+                }
+            }
+            Ev::Window(h, front) => {
+                self.schedule_snapshot(Duration::from_secs(3));
+                if front {
+                    self.check_triggers(h);
+                }
+            }
+            // Windows takes a moment to move everything after a monitor comes or goes.
+            Ev::Display => self.timer(TIMER_DISPLAY, Duration::from_secs(3)),
+            Ev::Colors => self.apply_appearance(),
+            Ev::Ending(on) => self.ending = on,
             Ev::Command(c) => self.command(&c),
         }
     }
@@ -857,11 +1408,24 @@ impl App {
                     self.sh.restoring = Some((d, t));
                     tray::set_tip(self.main, &self.tip());
                 }
-                Job::Restored(r) => {
-                    self.sh.restoring = None;
-                    self.sh.restoring_id = None;
-                    tray::set_tip(self.main, &self.tip());
-                    self.toast(&r.headline(), r.problems(), None);
+                Job::Restored(r, before, how) => self.restored(r, before, how),
+                Job::History(g) => self.history(g),
+                Job::Answer(n, q, c, r) => self.answered(n, q, c, r),
+                Job::Checked(r) => self.sh.ai_note = self.sh.ai_key.then(|| r.map(|_| "The key works.".into())),
+                Job::Ended(pid) => {
+                    if self.sh.restoring.is_some() {
+                        // Rare enough that trying again shortly is simpler than a queue.
+                        let (tx, main) = (self.tx.clone(), self.main.0 as isize);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(1));
+                            let _ = tx.send(Job::Ended(pid));
+                            wake(main);
+                        });
+                    } else if let Some(i) = self.returns.iter().position(|r| r.0 == pid) {
+                        let (_, _, ws) = self.returns.remove(i);
+                        self.known.remove(&pid);
+                        self.restore(ws, wm::Options { launch_missing: false, focus: false, ..self.options() }, How::Back);
+                    }
                 }
                 Job::Folder(f) => {
                     let list = self.sh.settings.folders.get_or_insert_with(Vec::new);
@@ -889,6 +1453,8 @@ impl App {
         }
         if !self.settings_view.visible {
             self.settings_view.surface = None;
+            self.sh.history = None;
+            self.sh.running = Vec::new();
         }
         if !self.palette_view.visible && !self.settings_view.visible {
             self.sh.icons.clear();
@@ -938,7 +1504,7 @@ unsafe extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if which == Which::Palette {
                 info.ptMinTrackSize = POINT { x: 1, y: 1 };
             } else {
-                let k = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                let k = scaled_dpi(hwnd) as f32 / 96.0;
                 info.ptMinTrackSize = POINT { x: (settings::MIN_W * k) as i32, y: (settings::MIN_H * k) as i32 };
             }
         }
@@ -1003,6 +1569,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TRAY => push(Ev::Tray(lp.0 as u32 & 0xFFFF)),
         WM_WAKE => push(Ev::Wake),
         WM_TIMER => push(Ev::Timer(wp.0)),
+        WM_DISPLAYCHANGE => push(Ev::Display),
+        WM_SETTINGCHANGE if lp.0 != 0 && PCWSTR(lp.0 as _).to_string().is_ok_and(|s| s == "ImmersiveColorSet") => push(Ev::Colors),
+        WM_QUERYENDSESSION => {
+            push(Ev::Ending(true));
+            return LRESULT(1);
+        }
+        WM_ENDSESSION if wp.0 == 0 => push(Ev::Ending(false)),
         WM_COPYDATA => {
             let d = &*(lp.0 as *const COPYDATASTRUCT);
             if !d.lpData.is_null() && d.cbData < 4096 {
@@ -1015,6 +1588,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     LRESULT(0)
+}
+
+unsafe extern "system" fn window_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, _: i32, _: u32, _: u32) {
+    if object == OBJID_WINDOW.0 && !hwnd.is_invalid() {
+        push(Ev::Window(hwnd.0 as isize, matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_SHOW)));
+    }
 }
 
 fn first_run_folders() -> Vec<String> {
@@ -1033,6 +1612,7 @@ pub fn parse_command(args: &[String]) -> String {
         Some("--settings") => "settings".into(),
         Some("--quit") => "quit".into(),
         Some("--background") => "background".into(),
+        Some("--undo") => "undo".into(),
         Some("--save") => format!("save\n{rest}"),
         Some("--restore") => format!("restore\n{rest}"),
         _ => "palette".into(),
@@ -1071,7 +1651,7 @@ pub fn run(args: &[String]) -> windows::core::Result<()> {
             return Ok(());
         }
         com_init();
-        tray::dark_menus();
+        tray::dark_menus(true);
         let inst = GetModuleHandleW(None)?;
         let class = |name: PCWSTR, proc: WNDPROC| {
             RegisterClassExW(&WNDCLASSEXW {
@@ -1106,8 +1686,6 @@ pub fn run(args: &[String]) -> windows::core::Result<()> {
             Some(inst.into()),
             None,
         )?;
-        attr(ph, DWMWA_USE_IMMERSIVE_DARK_MODE, 1i32);
-        attr(ph, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
         attr(ph, DWMWA_TRANSITIONS_FORCEDISABLED, 1i32);
 
         let dir = data_dir();
@@ -1118,6 +1696,13 @@ pub fn run(args: &[String]) -> windows::core::Result<()> {
         }
         let raw = main.0 as isize;
         let (tx, jobs) = channel();
+        let recorder = {
+            let tx = tx.clone();
+            recorder::start(dir.join("history"), move |g| {
+                let _ = tx.send(Job::History(g));
+                wake(raw);
+            })
+        };
         let mut app = App {
             main,
             gfx: Gfx::new()?,
@@ -1133,6 +1718,14 @@ pub fn run(args: &[String]) -> windows::core::Result<()> {
                 hotkey_ok: false,
                 autostart: false,
                 backdrop: false,
+                light: false,
+                history: None,
+                triggers: store::load(&dir.join("triggers.json")),
+                running: Vec::new(),
+                offer: None,
+                undo: None,
+                ai_key: ai::has_key(&dir),
+                ai_note: None,
             },
             palette_view: View::new(),
             settings_view: View::new(),
@@ -1143,6 +1736,19 @@ pub fn run(args: &[String]) -> windows::core::Result<()> {
             tx,
             previous: HWND::default(),
             quit: false,
+            recorder,
+            chat: Vec::new(),
+            asked: 0,
+            todo: VecDeque::new(),
+            save_due: false,
+            snap_waiting: false,
+            last_snap: None,
+            ending: false,
+            began: now_secs(),
+            displays: MonitorWatch::new(wm::monitors().len()),
+            pending: Vec::new(),
+            known: HashSet::new(),
+            returns: Vec::new(),
         };
         app.palette_view.hwnd = ph;
         app.apply_appearance();
@@ -1159,7 +1765,14 @@ pub fn run(args: &[String]) -> windows::core::Result<()> {
         if first_run {
             app.save_settings();
         }
+        app.schedule_snapshot(Duration::from_secs(5));
         APP.with(|a| *a.borrow_mut() = Some(app));
+        // Windows reports these as they happen, so nothing here ever has to poll.
+        for (from, to) in [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND)] {
+            // Wine never reports a window coming forward, so there a window appearing stands in for it.
+            let (from, to) = if from == EVENT_SYSTEM_FOREGROUND && is_wine() { (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW) } else { (from, to) };
+            SetWinEventHook(from, to, None, Some(window_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        }
         push(Ev::Command(if first_run && command != "background" { "settings".into() } else { command }));
 
         let mut msg = MSG::default();
@@ -1187,6 +1800,11 @@ pub fn run(args: &[String]) -> windows::core::Result<()> {
             }
         }
         tray::remove(main);
+        APP.with(|a| {
+            if let Some(a) = a.borrow_mut().as_mut().filter(|a| a.save_due) {
+                a.save_settings();
+            }
+        });
         APP.with(|a| a.borrow_mut().take());
         let _ = CloseHandle(mutex);
     }

@@ -66,3 +66,52 @@ pub fn is_wine() -> bool {
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     unsafe { GetModuleHandleW(w!("ntdll.dll")).is_ok_and(|m| GetProcAddress(m, s!("wine_get_version")).is_some()) }
 }
+
+/// Local time minus UTC, in seconds.
+pub fn local_offset() -> i64 {
+    use windows::Win32::System::Time::*;
+    let mut z = TIME_ZONE_INFORMATION::default();
+    let season = match unsafe { GetTimeZoneInformation(&mut z) } {
+        2 => z.DaylightBias,
+        1 => z.StandardBias,
+        _ => 0,
+    };
+    -((z.Bias + season) as i64) * 60
+}
+
+fn local_parts(at: u64) -> windows::Win32::Foundation::SYSTEMTIME {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::FileTimeToSystemTime;
+    let ticks = ((at as i64 + local_offset()).max(0) as u64 + 11_644_473_600) * 10_000_000;
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let mut st = SYSTEMTIME::default();
+    unsafe {
+        let _ = FileTimeToSystemTime(&ft, &mut st);
+    }
+    st
+}
+
+/// The time of day, written the way this PC is set up to write it.
+pub fn clock(at: u64) -> String {
+    use windows::Win32::Globalization::*;
+    let mut buf = [0u16; 32];
+    unsafe { GetTimeFormatEx(windows::core::PCWSTR::null(), TIME_NOSECONDS, Some(&local_parts(at)), None, Some(&mut buf)) };
+    from_wide(&buf)
+}
+
+/// "Today", "Yesterday" or the name of the weekday.
+pub fn day_name(at: u64) -> String {
+    use orbit_core::history::day_of;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Globalization::*;
+    let off = local_offset();
+    match day_of(now_secs(), off).saturating_sub(day_of(at, off)) {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ => {
+            let mut buf = [0u16; 32];
+            unsafe { GetDateFormatEx(PCWSTR::null(), Default::default(), Some(&local_parts(at)), w!("dddd"), Some(&mut buf), None) };
+            from_wide(&buf)
+        }
+    }
+}

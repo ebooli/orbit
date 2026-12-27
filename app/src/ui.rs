@@ -1,43 +1,13 @@
 //! A tiny immediate-mode toolkit: every control is a function that draws itself and reports
 //! what happened to it this frame. Mouse and keyboard reach every control the same way.
 use crate::gfx::*;
-use orbit_core::config::{legible_accent, luminance, parse_color, Settings};
+use crate::look;
+use orbit_core::config::Style;
 use std::collections::HashMap;
 use std::time::Instant;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-#[derive(Clone, Copy)]
-pub struct Theme {
-    pub accent: Col,
-    pub on_accent: Col,
-    pub text: Col,
-    pub muted: Col,
-    pub faint: Col,
-    pub panel: Col,
-    pub raised: Col,
-    pub line: Col,
-    pub danger: Col,
-}
-
-pub const INK: [f32; 3] = [0.078, 0.088, 0.122]; // #14161F
-
-impl Theme {
-    pub fn new(s: &Settings, see_through: bool) -> Theme {
-        let a = legible_accent(parse_color(&s.accent).unwrap_or([0.94, 0.71, 0.35]));
-        let on = if luminance(a) > 0.28 { [0.07, 0.075, 0.1, 1.0] } else { [1.0; 4] };
-        Theme {
-            accent: [a[0], a[1], a[2], 1.0],
-            on_accent: on,
-            text: [0.93, 0.94, 0.965, 1.0],
-            muted: [0.66, 0.685, 0.755, 1.0],
-            faint: [0.50, 0.525, 0.60, 1.0],
-            panel: [INK[0], INK[1], INK[2], if see_through { 0.80 } else { 1.0 }],
-            raised: [0.78, 0.83, 1.0, 0.065],
-            line: [0.78, 0.83, 1.0, 0.11],
-            danger: [0.96, 0.52, 0.50, 1.0],
-        }
-    }
-}
+pub use crate::look::Theme;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Key {
@@ -122,11 +92,12 @@ impl Default for UiState {
 }
 
 impl UiState {
-    pub fn begin(&mut self, animate: bool) {
+    pub fn begin(&mut self, animate: bool, speed: f32) {
         let now = Instant::now();
         // After a pause the first step is one frame long, not the length of the pause.
         let gap = (now - self.last).as_secs_f32();
         self.dt = if self.animating { gap.min(0.05) } else { 0.016 };
+        self.dt *= speed;
         self.last = now;
         self.animating = false;
         self.animate = animate;
@@ -244,6 +215,11 @@ impl Ui<'_> {
         Resp { hover, clicked }
     }
 
+    /// True from pressing a control until the button is let go, wherever the pointer goes.
+    pub fn held(&self, id: Id) -> bool {
+        self.s.active == Some(id)
+    }
+
     pub fn focus_ring(&mut self, id: Id, r: R, radius: f32) {
         if self.s.show_focus && self.s.focus == Some(id) {
             self.p.stroke(r.inset(-3.0), radius + 3.0, 2.0, self.t.accent);
@@ -260,13 +236,17 @@ impl Ui<'_> {
         let held = resp.hover && self.i.down;
         let glow = self.s.anim(i, if held { 1.6 } else if resp.hover { 1.0 } else { 0.0 }, 22.0);
         let t = self.t;
-        let (bg, fg) = match look {
-            Look::Primary => (mix(t.accent, [1.0, 1.0, 1.0, 1.0], 0.12 * glow), t.on_accent),
-            Look::Plain => (alpha(t.raised, 1.35 + glow * 0.9), t.text),
-            Look::Quiet => (alpha(t.raised, glow), mix(t.muted, t.text, glow.min(1.0))),
+        let fg = match look {
+            Look::Primary => t.on_fill,
+            Look::Plain => t.text,
+            Look::Quiet => mix(t.muted, t.text, glow.min(1.0)),
         };
-        self.p.fill(r, 7.0, bg);
-        self.focus_ring(i, r, 7.0);
+        let corner = t.radius(7.0, r);
+        match look {
+            Look::Quiet => self.p.fill(r, corner, alpha(t.raised, glow)),
+            _ => look::control(self.p, r, 7.0, look == Look::Primary, glow, &t),
+        }
+        self.focus_ring(i, r, corner);
         let icon_size = 16.0;
         if label.is_empty() {
             if let Some(ic) = icon {
@@ -296,10 +276,82 @@ impl Ui<'_> {
         self.p.text(label, R::new(r.x, r.y + 6.0, r.w - 60.0, 20.0), 14.0, Weight::Regular, Align::Left, t.text);
         self.p.text(hint, R::new(r.x, r.y + 26.0, r.w - 60.0, 18.0), 12.0, Weight::Regular, Align::Left, t.muted);
         let sw = R::new(r.right() - 40.0, r.y + (r.h - 22.0) / 2.0, 40.0, 22.0);
-        self.p.fill(sw, 11.0, mix([0.30, 0.325, 0.40, 1.0], t.accent, k));
+        self.switch(sw, k);
         self.focus_ring(i, sw, 11.0);
-        self.p.fill(R::new(sw.x + 3.0 + 18.0 * k, sw.y + 3.0, 16.0, 16.0), 8.0, mix([0.93, 0.94, 0.96, 1.0], t.on_accent, k));
         resp.clicked
+    }
+
+    fn switch(&self, sw: R, k: f32) {
+        let t = self.t;
+        let off = if t.light { [0.64, 0.67, 0.75, 1.0] } else { [0.30, 0.325, 0.40, 1.0] };
+        if t.style == Style::Soft {
+            look::well(self.p, sw, 11.0, &Theme { corner: 1.0, ..t });
+            self.p.fill(sw.inset(2.0), 9.0, alpha(t.fill, k));
+        } else {
+            self.p.fill(sw, 11.0, mix(off, t.fill, k));
+        }
+        let knob = R::new(sw.x + 3.0 + 18.0 * k, sw.y + 3.0, 16.0, 16.0);
+        let c = if t.style == Style::Soft && !t.light { [0.62, 0.66, 0.75, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
+        self.p.fill(knob, 8.0, mix(c, t.on_fill, k));
+    }
+
+    /// A track to drag along. The arrow keys move it one step. Returns true when it changed.
+    pub fn slider(&mut self, name: &str, r: R, v: &mut f32, min: f32, max: f32, step: f32) -> bool {
+        let i = id(name);
+        self.hit(i, r);
+        let old = *v;
+        if self.held(i) {
+            if let Some((x, _)) = self.i.mouse {
+                *v = min + (max - min) * ((x - r.x - 9.0) / (r.w - 18.0)).clamp(0.0, 1.0);
+            }
+        }
+        if self.s.focus == Some(i) {
+            self.i.keys.retain(|k| {
+                match VIRTUAL_KEY(k.vk as u16) {
+                    VK_LEFT => *v -= step,
+                    VK_RIGHT => *v += step,
+                    _ => return true,
+                }
+                false
+            });
+        }
+        *v = ((*v / step).round() * step).clamp(min, max);
+        let t = self.t;
+        let groove = R::new(r.x, r.y + r.h / 2.0 - 3.0, r.w, 6.0);
+        look::well(self.p, groove, 3.0, &Theme { corner: 1.0, ..t });
+        let x = r.x + 9.0 + (r.w - 18.0) * (*v - min) / (max - min);
+        self.p.fill(R::new(groove.x, groove.y, x - groove.x, 6.0), 3.0, t.fill);
+        let knob = R::new(x - 9.0, r.y + r.h / 2.0 - 9.0, 18.0, 18.0);
+        self.p.fill(knob.inset(-1.0), 10.0, alpha([0.0, 0.0, 0.0, 1.0], 0.18));
+        self.p.fill(knob, 9.0, [1.0; 4]);
+        self.p.fill(knob.inset(5.0), 4.0, t.fill);
+        self.focus_ring(i, knob, 9.0);
+        *v != old
+    }
+
+    /// A row of choices of which one is on. Returns the one just clicked.
+    pub fn segments(&mut self, name: &str, x: f32, y: f32, labels: &[&str], on: usize) -> Option<usize> {
+        let t = self.t;
+        let widths: Vec<f32> = labels.iter().map(|l| self.p.g.measure(l, 13.0, Weight::Medium).ceil() + 26.0).collect();
+        let r = R::new(x, y, widths.iter().sum::<f32>() + 6.0, 36.0);
+        look::well(self.p, r, 9.0, &t);
+        let to: f32 = widths[..on.min(labels.len())].iter().sum();
+        let at = self.s.anim(id(name), to, 26.0);
+        let pill = R::new(x + 3.0 + at, y + 3.0, widths[on.min(labels.len() - 1)], 30.0);
+        look::control(self.p, pill, 7.0, false, 0.6, &t);
+        let (mut cx, mut hit) = (x + 3.0, None);
+        for (n, (l, w)) in labels.iter().zip(&widths).enumerate() {
+            let seg = R::new(cx, y + 3.0, *w, 30.0);
+            let me = id(&format!("{name}{n}"));
+            let resp = self.hit(me, seg);
+            if resp.clicked {
+                hit = Some(n);
+            }
+            self.p.text(l, seg, 13.0, Weight::Medium, Align::Center, if n == on || resp.hover { t.text } else { t.muted });
+            self.focus_ring(me, seg, t.radius(7.0, seg));
+            cx += w;
+        }
+        hit
     }
 
     pub fn text_field(&mut self, name: &str, r: R, value: &mut String, placeholder: &str, size: f32, framed: bool) -> Edit {
@@ -433,9 +485,9 @@ impl Ui<'_> {
 
         let t = self.t;
         if framed {
-            self.p.fill(r, 7.0, alpha(t.raised, 1.1));
+            look::well(self.p, r, 7.0, &t);
             let k = self.s.anim(me, focused as u8 as f32, 22.0);
-            self.p.stroke(r, 7.0, 1.0 + 0.5 * k, mix(t.line, t.accent, k));
+            self.p.stroke(r, t.radius(7.0, r), 1.0 + 0.5 * k, mix(t.line, t.accent, k));
         }
         let caret = width(&chars[..c.at]);
         if caret - c.scroll > inner.w - 2.0 {
@@ -447,7 +499,7 @@ impl Ui<'_> {
             let top = r.y + (r.h - line) / 2.0;
             if focused && c.at != c.anchor {
                 let (a, b) = (width(&chars[..c.at.min(c.anchor)]), width(&chars[..c.at.max(c.anchor)]));
-                self.p.fill(R::new(inner.x - c.scroll + a, top, b - a, line), 3.0, alpha(t.accent, 0.32));
+                self.p.fill(R::new(inner.x - c.scroll + a, top, b - a, line), 3.0, alpha(t.fill, 0.36));
             }
             if chars.is_empty() {
                 self.p.text(placeholder, inner, size, Weight::Regular, Align::Left, t.faint);

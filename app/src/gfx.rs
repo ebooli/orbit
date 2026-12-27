@@ -71,7 +71,8 @@ icons! {
     Search = "search", AppWindow = "app-window", File = "file", Folder = "folder", Globe = "globe",
     Workspace = "panels-top-left", Settings = "settings", Plus = "plus", Trash = "trash-2", Pencil = "pencil",
     Check = "check", X = "x", Palette = "palette", Sliders = "sliders-horizontal", Refresh = "refresh-cw",
-    Power = "power", Alert = "triangle-alert", Undo = "undo-2", FolderOpen = "folder-open", Save = "save",
+    Power = "power", Alert = "triangle-alert", Undo = "undo-2", FolderOpen = "folder-open", Save = "save", History = "history", Zap = "zap", Monitor = "monitor",
+    Sparkles = "sparkles", Key = "key-round", Minimize = "minimize-2",
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -226,6 +227,9 @@ pub struct Surface {
     pub dpi: u32,
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
+    bits: *const u8,
+    /// The finished background, so that its gradients are only computed when it changes.
+    background: RefCell<Option<(String, ID2D1Bitmap)>>,
     images: RefCell<HashMap<String, ID2D1Bitmap>>,
 }
 
@@ -265,18 +269,38 @@ impl Surface {
             let old = SelectObject(dc, bmp.into());
             let black = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
             let brush = rt.CreateSolidColorBrush(&black, None)?;
-            Ok(Surface { dc, bmp, old, px: (w, h), dpi, rt, brush, images: Default::default() })
+            Ok(Surface { dc, bmp, old, px: (w, h), dpi, rt, brush, bits: bits as _, background: Default::default(), images: Default::default() })
         }
     }
 
-    pub fn paint(&self, g: &Gfx, background: Col, draw: impl FnOnce(&Painter)) -> Result<()> {
+    pub fn paint(&self, g: &Gfx, key: &str, background: impl Fn(&Painter), draw: impl FnOnce(&Painter)) -> Result<()> {
+        if !self.background.borrow().as_ref().is_some_and(|b| b.0 == key) {
+            self.pass(g, &background)?;
+            unsafe {
+                let _ = GdiFlush();
+                let size = D2D_SIZE_U { width: self.px.0 as u32, height: self.px.1 as u32 };
+                let made = self.rt.CreateBitmap(size, Some(self.bits as _), size.width * 4, &BITMAP_KIND)?;
+                *self.background.borrow_mut() = Some((key.to_string(), made));
+            }
+        }
+        self.pass(g, |p| {
+            if let Some((_, b)) = &*self.background.borrow() {
+                let k = 96.0 / self.dpi as f32;
+                let r = R::new(0.0, 0.0, self.px.0 as f32 * k, self.px.1 as f32 * k);
+                unsafe { self.rt.DrawBitmap(b, Some(&r.d2d()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None) };
+            }
+            draw(p)
+        })
+    }
+
+    fn pass(&self, g: &Gfx, draw: impl FnOnce(&Painter)) -> Result<()> {
         unsafe {
             self.rt.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.px.0, bottom: self.px.1 })?;
             self.rt.SetDpi(self.dpi as f32, self.dpi as f32);
             self.rt.BeginDraw();
             self.rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             self.rt.SetTransform(&Matrix3x2::identity());
-            self.rt.Clear(Some(&color(background)));
+            self.rt.Clear(Some(&color([0.0; 4])));
             draw(&Painter { g, s: self, fade: std::cell::Cell::new(1.0), shift: std::cell::Cell::new((0.0, 0.0)) });
             self.rt.EndDraw(None, None)
         }
@@ -307,6 +331,12 @@ impl Drop for Surface {
         }
     }
 }
+
+const BITMAP_KIND: D2D1_BITMAP_PROPERTIES = D2D1_BITMAP_PROPERTIES {
+    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+    dpiX: 96.0,
+    dpiY: 96.0,
+};
 
 fn color(c: Col) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: c[3] }
@@ -352,6 +382,46 @@ impl Painter<'_> {
     pub fn stroke(&self, r: R, radius: f32, width: f32, c: Col) {
         let rr = D2D1_ROUNDED_RECT { rect: r.inset(width / 2.0).d2d(), radiusX: radius, radiusY: radius };
         unsafe { self.s.rt.DrawRoundedRectangle(&rr, self.ink(c), width, None) };
+    }
+
+    fn stops(&self, stops: &[(f32, Col)]) -> Option<ID2D1GradientStopCollection> {
+        let f = self.fade.get();
+        // Wine forgets to multiply gradient colours by their alpha, which would make them glow.
+        let fix = |c: Col| if crate::util::is_wine() { [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]] } else { c };
+        let s: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|&(position, c)| D2D1_GRADIENT_STOP { position, color: color(fix(alpha(c, f))) }).collect();
+        unsafe { self.s.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok() }
+    }
+
+    fn linear(&self, a: (f32, f32), b: (f32, f32), stops: &[(f32, Col)]) -> Option<ID2D1LinearGradientBrush> {
+        let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: a.0, Y: a.1 }, endPoint: Vector2 { X: b.0, Y: b.1 } };
+        unsafe { self.s.rt.CreateLinearGradientBrush(&ends, None, &self.stops(stops)?).ok() }
+    }
+
+    /// Fills with a gradient running from `a` to `b`.
+    pub fn gradient(&self, r: R, radius: f32, a: (f32, f32), b: (f32, f32), stops: &[(f32, Col)]) {
+        if let Some(brush) = self.linear(a, b, stops) {
+            let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+            unsafe { self.s.rt.FillRoundedRectangle(&rr, &brush) };
+        }
+    }
+
+    pub fn stroke_gradient(&self, r: R, radius: f32, width: f32, a: (f32, f32), b: (f32, f32), stops: &[(f32, Col)]) {
+        if let Some(brush) = self.linear(a, b, stops) {
+            let rr = D2D1_ROUNDED_RECT { rect: r.inset(width / 2.0).d2d(), radiusX: radius, radiusY: radius };
+            unsafe { self.s.rt.DrawRoundedRectangle(&rr, &brush, width, None) };
+        }
+    }
+
+    /// A round, soft patch of colour inside `r`.
+    pub fn glow(&self, r: R, corner: f32, centre: (f32, f32), radius: f32, c: Col) {
+        // Eased stops hide the rim that a plain two-stop falloff leaves.
+        let ease: Vec<(f32, Col)> = (0..=6).map(|i| i as f32 / 6.0).map(|x| (x, alpha(c, 1.0 - x * x * (3.0 - 2.0 * x)))).collect();
+        let shape = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: Vector2 { X: centre.0, Y: centre.1 }, gradientOriginOffset: Default::default(), radiusX: radius, radiusY: radius };
+        unsafe {
+            if let Some(b) = self.stops(&ease).and_then(|s| self.s.rt.CreateRadialGradientBrush(&shape, None, &s).ok()) {
+                self.s.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: corner, radiusY: corner }, &b);
+            }
+        }
     }
 
     pub fn hline(&self, x: f32, y: f32, w: f32, c: Col) {
@@ -427,11 +497,7 @@ impl Painter<'_> {
                     D2D_SIZE_U { width: px.width, height: px.height },
                     Some(px.data.as_ptr() as _),
                     px.width * 4,
-                    &D2D1_BITMAP_PROPERTIES {
-                        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                        dpiX: 96.0,
-                        dpiY: 96.0,
-                    },
+                    &BITMAP_KIND,
                 );
                 match made {
                     Ok(b) => cache.insert(key.to_string(), b),

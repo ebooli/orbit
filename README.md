@@ -1,9 +1,13 @@
 # Orbit
 
-A small Windows utility that does two things:
+A small Windows utility that searches your PC and looks after your windows:
 
 - **Command palette.** Press Alt+Space anywhere and search your apps, chosen folders, recent files, websites and workspaces.
 - **Workspaces.** Save which windows are open and where they are, then bring the whole layout back later.
+- **Time machine.** Orbit remembers how your windows were arranged for 7 days. Scrub back to any moment, or type a time such as `3pm` or `20 min ago` in the palette. After a restart it offers the layout from before.
+- **Triggers.** Restore a workspace by itself when an app opens or the number of monitors changes, and put everything back when the app closes.
+- **AI helper.** Off until you turn it on. Ask for things in your own words, such as "put my browser on the left and my notes on the right". Orbit shows each step first, and nothing happens until you agree.
+- **Themes.** Classic, glass, soft and liquid glass, each dark or light, with your own accent color, roundness, size, spacing and speed.
 
 It is one program of about 1 MB. There is no installer, and it needs no other software.
 
@@ -24,7 +28,7 @@ Type `save` and a name to save the current layout. Using the same name again rep
 
 If another program already uses Alt+Space, Orbit picks Ctrl+Shift+Space on first run. You can change the shortcut in settings.
 
-From a terminal or a shortcut: `orbit --restore NAME`, `orbit --save NAME`, `orbit --settings`, `orbit --quit`.
+From a terminal or a shortcut: `orbit --restore NAME`, `orbit --save NAME`, `orbit --undo`, `orbit --settings`, `orbit --quit`.
 
 ## How restoring works
 
@@ -32,6 +36,8 @@ From a terminal or a shortcut: `orbit --restore NAME`, `orbit --save NAME`, `orb
 - Closed apps are started, with the same document when Orbit could tell what it was. Orbit waits for the real window rather than a splash screen, and checks again after a moment in case the app moves itself.
 - Apps that are missing, not responding or running as administrator are listed afterwards. The rest of the layout is still restored.
 - Monitors are recognized by their hardware identity. If one is unplugged or has a different size or scale, its windows are resized to fit another monitor and kept on screen.
+- The last restore can be undone from the palette. Apps it opened stay open, because closing them could lose your work.
+- Triggers react when an app starts, not when a program that is already running opens another window.
 
 ### Known limits
 
@@ -41,9 +47,17 @@ From a terminal or a shortcut: `orbit --restore NAME`, `orbit --save NAME`, `orb
 - Orbit cannot be read by screen readers yet.
 - The program is not code-signed, so Windows SmartScreen may warn the first time.
 
+## The AI helper
+
+It uses Claude through Anthropic's API, with an API key you add yourself in settings. Anthropic bills each request to your account. Type a request in the palette and choose **Ask AI**, or start with `?`.
+
+It can open apps and websites, move and minimize windows, save and restore workspaces, go back in time, add triggers and change Orbit's look. It cannot close windows, delete anything or change Windows settings.
+
+Each question sends your message, which apps are open and where, monitor sizes, and the names of your installed apps and workspaces. Window titles are sent only if you allow it. File contents and the time machine are never sent. Anthropic's API terms decide how long it keeps them. The key is encrypted with your Windows account and is sent only to `api.anthropic.com`.
+
 ## Your data
 
-Everything is in `%APPDATA%\Orbit` as JSON, and nothing is sent anywhere. Workspaces include window titles and the command lines of saved apps. Command lines that look like they hold a password, a token or a web address are left out. If a file is damaged, Orbit uses the previous copy.
+Everything is in `%APPDATA%\Orbit` as JSON, and nothing leaves your PC unless you turn on the AI helper. Workspaces and the time machine include window titles and the command lines of saved apps. Command lines that look like they hold a password, a token or a web address are left out. The time machine leaves out the titles of private browser windows, forgets everything after 7 days, and can be cleared or turned off in settings. If a file is damaged, Orbit uses the previous copy.
 
 ## Building
 
@@ -66,3 +80,7 @@ The second set opens and moves real windows, so leave the keyboard and mouse alo
 `core` holds the logic that does not depend on Windows. `app` holds the rest, drawn with Direct2D in software to keep memory use low.
 
 Icons are from [Lucide](https://lucide.dev) (ISC license, in `app/assets/icons/LICENSE`).
+
+## License
+
+MIT. See `LICENSE`.

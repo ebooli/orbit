@@ -1,10 +1,14 @@
 //! The main window: workspaces, search sources, appearance and general settings.
 use crate::app::{Action, Shared};
 use crate::gfx::*;
+use crate::look;
 use crate::map;
+use crate::timeline::Timeline;
+use crate::triggers::TriggersPage;
 use crate::ui::*;
 use crate::util::now_secs;
-use orbit_core::config::{parse_color, Site, ACCENTS};
+use orbit_core::ai;
+use orbit_core::config::*;
 use orbit_core::hotkey::{self, Hotkey};
 use orbit_core::model::*;
 use orbit_core::sites::{host_of, normalize_url};
@@ -12,20 +16,26 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 pub const MIN_W: f32 = 820.0;
 pub const MIN_H: f32 = 560.0;
-const NAV: f32 = 206.0;
+pub const NAV: f32 = 206.0;
 const PAD: f32 = 36.0;
 
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
 pub enum Page {
     #[default]
     Workspaces,
+    TimeMachine,
+    Triggers,
+    Ai,
     Search,
     Appearance,
     General,
 }
 
-const PAGES: [(Page, &str, Icon); 4] = [
+const PAGES: [(Page, &str, Icon); 7] = [
     (Page::Workspaces, "Workspaces", Icon::Workspace),
+    (Page::TimeMachine, "Time machine", Icon::History),
+    (Page::Triggers, "Triggers", Icon::Zap),
+    (Page::Ai, "AI helper", Icon::Sparkles),
     (Page::Search, "Search", Icon::Search),
     (Page::Appearance, "Appearance", Icon::Palette),
     (Page::General, "General", Icon::Sliders),
@@ -47,6 +57,9 @@ pub struct SettingsView {
     pub recording: bool,
     record_error: bool,
     last_focus: Option<Id>,
+    entered: Option<Page>,
+    timeline: Timeline,
+    triggers: TriggersPage,
 }
 
 fn ago(then: u64) -> String {
@@ -65,7 +78,26 @@ fn ago(then: u64) -> String {
     }
 }
 
+pub(crate) fn title(ui: &Ui, col: R, y: f32, s: &str) -> f32 {
+    ui.p.text(s, R::new(col.x, y, col.w, 36.0), 25.0, Weight::Semibold, Align::Left, ui.t.text);
+    y + 52.0
+}
+
+pub(crate) fn section(ui: &Ui, col: R, y: f32, s: &str, hint: &str) -> f32 {
+    ui.p.text(s, R::new(col.x, y, col.w, 24.0), 16.0, Weight::Semibold, Align::Left, ui.t.text);
+    if hint.is_empty() {
+        return y + 32.0;
+    }
+    y + 25.0 + ui.p.para(hint, col.x, y + 25.0, col.w, 13.0, ui.t.muted) + 11.0
+}
+
 impl SettingsView {
+    /// Pages that show live data load it again the next time they are drawn.
+    pub fn shown(&mut self) {
+        self.entered = None;
+        self.timeline.reset();
+    }
+
     pub fn go(&mut self, page: Page) {
         self.page = page;
         self.scroll = 0.0;
@@ -81,21 +113,28 @@ impl SettingsView {
             self.record(ui, &mut acts);
         }
 
-        // Ctrl+1 to Ctrl+4 jump between pages.
+        // Ctrl+1 to Ctrl+7 jump between pages.
         ui.i.keys.retain(|k| {
-            if k.ctrl && !k.alt && (0x31..=0x34).contains(&k.vk) {
+            if k.ctrl && !k.alt && (0x31..=0x37).contains(&k.vk) {
                 self.go(PAGES[(k.vk - 0x31) as usize].0);
                 return false;
             }
             true
         });
 
-        // Sidebar.
-        ui.p.fill(R::new(0.0, 0.0, NAV, h), 0.0, [0.0, 0.0, 0.0, 0.16]);
+        if self.entered != Some(self.page) {
+            self.entered = Some(self.page);
+            match self.page {
+                Page::TimeMachine => acts.push(Action::LoadHistory),
+                Page::Triggers => acts.push(Action::LoadRunning),
+                _ => {}
+            }
+        }
+
         let slot = PAGES.iter().position(|p| p.0 == self.page).unwrap_or(0) as f32;
         let bar = ui.s.anim(id("nav-bar"), slot, 28.0);
         let row = R::new(10.0, 16.0 + bar * 42.0, NAV - 20.0, 38.0);
-        ui.p.fill(row, 8.0, alpha(t.raised, 1.5));
+        look::chosen(ui.p, row, 8.0, &t);
         ui.p.fill(R::new(row.x, row.y + 11.0, 3.0, 16.0), 1.5, t.accent);
         for (n, (page, label, icon)) in PAGES.iter().enumerate() {
             let r = R::new(10.0, 16.0 + n as f32 * 42.0, NAV - 20.0, 38.0);
@@ -129,6 +168,9 @@ impl SettingsView {
         p.clip(area, || {
             y = match self.page {
                 Page::Workspaces => self.workspaces(ui, sh, col, y, &mut acts),
+                Page::TimeMachine => self.timeline.frame(ui, sh, col, y, &mut acts),
+                Page::Triggers => self.triggers.frame(ui, sh, col, y, &mut acts),
+                Page::Ai => self.ai(ui, sh, col, y, &mut acts),
                 Page::Search => self.search(ui, sh, col, y, &mut acts),
                 Page::Appearance => self.appearance(ui, sh, col, y, &mut acts),
                 Page::General => self.general(ui, sh, col, y, &mut acts),
@@ -163,8 +205,9 @@ impl SettingsView {
             let bh = 44.0 + lines.len().min(4) as f32 * 19.0 + if lines.is_empty() { 0.0 } else { 6.0 };
             let widest = lines.iter().take(4).map(|l| ui.p.g.measure(l, 12.0, Weight::Regular) + 64.0).fold(bw, f32::max).min(w - 60.0);
             let r = R::new((w + NAV - widest) / 2.0, h - (bh + 20.0) * shown, widest, bh);
-            ui.p.fill(r, 10.0, [0.17, 0.185, 0.245, 1.0]);
-            ui.p.stroke(r, 10.0, 1.0, alpha(t.line, 1.6));
+            let corner = t.radius(10.0, r);
+            ui.p.fill(r, corner, t.notice);
+            ui.p.stroke(r, corner, 1.0, alpha(t.line, 1.6));
             let (icon, c) = if lines.is_empty() { (Icon::Check, t.accent) } else { (Icon::Alert, t.danger) };
             ui.p.icon(icon, r.x + 15.0, r.y + 13.0, 18.0, c);
             ui.p.text(&toast.text, R::new(r.x + 44.0, r.y, tw + 4.0, 44.0), 13.0, Weight::Regular, Align::Left, t.text);
@@ -172,28 +215,15 @@ impl SettingsView {
                 ui.p.text(l, R::new(r.x + 44.0, r.y + 40.0 + n as f32 * 19.0, r.w - 60.0, 18.0), 12.0, Weight::Regular, Align::Left, t.muted);
             }
             if undo && ui.button("toast-undo", R::new(r.right() - 82.0, r.y + 7.0, 72.0, 30.0), "Undo", None, Look::Plain) {
-                acts.push(Action::UndoDelete);
+                acts.push(Action::Undo);
             }
         }
         acts
     }
 
-    fn title(&self, ui: &Ui, col: R, y: f32, s: &str) -> f32 {
-        ui.p.text(s, R::new(col.x, y, col.w, 36.0), 25.0, Weight::Semibold, Align::Left, ui.t.text);
-        y + 52.0
-    }
-
-    fn section(&self, ui: &Ui, col: R, y: f32, s: &str, hint: &str) -> f32 {
-        ui.p.text(s, R::new(col.x, y, col.w, 24.0), 16.0, Weight::Semibold, Align::Left, ui.t.text);
-        if hint.is_empty() {
-            return y + 32.0;
-        }
-        y + 25.0 + ui.p.para(hint, col.x, y + 25.0, col.w, 13.0, ui.t.muted) + 11.0
-    }
-
     fn workspaces(&mut self, ui: &mut Ui, sh: &mut Shared, col: R, y: f32, acts: &mut Vec<Action>) -> f32 {
         let t = ui.t;
-        let mut y = self.title(ui, col, y, "Workspaces");
+        let mut y = title(ui, col, y, "Workspaces");
         let bw = ui.button_width("Save current layout", true);
         let f = ui.text_field("new-ws", R::new(col.x, y, col.w - bw - 10.0, 36.0), &mut self.new_name, "Name this layout, for example Writing", 14.0, true);
         if ui.button("save-ws", R::new(col.right() - bw, y, bw, 36.0), "Save current layout", Some(Icon::Save), Look::Primary) || f.submitted {
@@ -209,7 +239,7 @@ impl SettingsView {
             // An invented two-monitor desk shows what a workspace is better than a sentence can.
             let demo = demo();
             let open = ui.s.anim(id("demo"), 1.0, 5.0);
-            ui.p.fill(r, 12.0, alpha(t.raised, 0.7));
+            look::card(ui.p, r, 12.0, &t);
             map::draw(ui.p, R::new(r.x, r.y + 28.0, r.w, 104.0), &demo, &sh.icons, &t, open);
             ui.p.text("Arrange your windows, then save them here", R::new(r.x, r.y + 150.0, r.w, 24.0), 16.0, Weight::Semibold, Align::Center, t.text);
             let tip = format!("Restore any layout later from here, the tray, or {}.", sh.settings.hotkey);
@@ -223,7 +253,7 @@ impl SettingsView {
             let k = ui.s.anim(id(&format!("exp{}", ws.id)), open as u8 as f32, 22.0);
             let extra = (ws.windows.len() as f32 * 34.0 + 64.0) * k;
             let r = R::new(col.x, y, col.w, 118.0 + extra);
-            ui.p.fill(r, 12.0, alpha(t.raised, 0.8));
+            look::card(ui.p, r, 12.0, &t);
             let shown = ui.s.anim(id(&format!("card{}", ws.id)), 1.0, 9.0);
             map::draw(ui.p, R::new(r.x + 14.0, r.y + 14.0, 164.0, 90.0), ws, &sh.icons, &t, shown);
 
@@ -304,16 +334,88 @@ impl SettingsView {
         y
     }
 
+    fn ai(&mut self, ui: &mut Ui, sh: &mut Shared, col: R, y: f32, acts: &mut Vec<Action>) -> f32 {
+        let t = ui.t;
+        let mut y = title(ui, col, y, "AI helper");
+        let intro = "Type a request in the search, such as \u{201c}put my browser on the left and my notes on the right\u{201d}. Orbit shows the steps it would take, and nothing happens until you press Enter.";
+        y += ui.p.para(intro, col.x, y, col.w, 14.0, t.muted) + 18.0;
+        let was = sh.settings.ai;
+        let hint = if sh.ai_key { "While this is off, nothing is ever sent." } else { "Add your API key below to use it. While this is off, nothing is ever sent." };
+        let mut changed = ui.toggle("ai-on", R::new(col.x, y, col.w, 50.0), "Use the AI helper", hint, &mut sh.settings.ai);
+        y += 74.0;
+
+        y = section(ui, col, y, "Your API key", "The helper runs on Claude, made by Anthropic, and each request is billed to your own API account. The key is encrypted by Windows and stays on this PC.");
+        let state = if sh.ai_key { "A key is saved" } else { "No key yet" };
+        let r = R::new(col.x, y, col.w, 58.0);
+        look::card(ui.p, r, 10.0, &t);
+        ui.p.icon(Icon::Key, r.x + 18.0, r.y + 19.0, 20.0, if sh.ai_key { t.accent } else { t.muted });
+        ui.p.text(state, R::new(r.x + 52.0, r.y, 200.0, r.h), 14.0, Weight::Medium, Align::Left, t.text);
+        let mut bx = r.right() - 12.0;
+        let mut button = |ui: &mut Ui, name: &str, label: &str, look: Look| {
+            let w = ui.button_width(label, false);
+            bx -= w;
+            let hit = ui.button(name, R::new(bx, r.y + 12.0, w, 34.0), label, None, look);
+            bx -= 8.0;
+            hit
+        };
+        if sh.ai_key {
+            if button(ui, "ai-del", "Remove", Look::Quiet) {
+                acts.push(Action::RemoveKey);
+            }
+            if button(ui, "ai-paste", "Replace", Look::Plain) {
+                acts.push(Action::PasteKey);
+            }
+            if button(ui, "ai-check", "Test key", Look::Plain) {
+                acts.push(Action::CheckKey);
+            }
+        } else {
+            if button(ui, "ai-paste", "Paste copied key", Look::Primary) {
+                acts.push(Action::PasteKey);
+            }
+            if button(ui, "ai-get", "Get a key", Look::Plain) {
+                acts.push(Action::Open(crate::ai::KEYS_PAGE.into()));
+            }
+        }
+        y = r.bottom() + 10.0;
+        if let Some(note) = &sh.ai_note {
+            let (text, c) = match note {
+                Ok(s) => (s, t.muted),
+                Err(s) => (s, t.danger),
+            };
+            y += ui.p.para(text, col.x, y, col.w, 13.0, c) + 6.0;
+        }
+        y += 18.0;
+
+        y = section(ui, col, y, "Model", "Opus is the most capable and costs the most. Haiku is the quickest and cheapest.");
+        let models = ai::Model::LIST.map(|m| m.0);
+        if let Some(n) = ui.segments("ai-model", col.x, y, &ai::Model::LIST.map(|m| m.1), at(&models, sh.settings.ai_model)) {
+            sh.settings.ai_model = models[n];
+            changed = true;
+        }
+        y += 62.0;
+
+        let sent = "Your message, which apps are open and where, monitor sizes, and the names of your installed apps and workspaces go to Anthropic. File contents and your history never do.";
+        y = section(ui, col, y, "What gets sent when you ask", sent);
+        changed |= ui.toggle("ai-titles", R::new(col.x, y, col.w, 50.0), "Include window titles", "Helps tell two windows of one app apart. Titles often show the name of a file or page. Private browser windows are left out.", &mut sh.settings.ai_titles);
+        if changed {
+            if sh.settings.ai && !was && !sh.ai_key {
+                sh.ai_note = Some(Err("Add your API key to finish setting this up.".into()));
+            }
+            acts.push(Action::SettingsChanged);
+        }
+        y + 60.0
+    }
+
     fn search(&mut self, ui: &mut Ui, sh: &mut Shared, col: R, y: f32, acts: &mut Vec<Action>) -> f32 {
         let t = ui.t;
-        let mut y = self.title(ui, col, y, "Search");
+        let mut y = title(ui, col, y, "Search");
         let ix = sh.indexer.get();
 
-        y = self.section(ui, col, y, "Folders", "File and folder names inside these are searchable. Orbit never reads what is in the files.");
+        y = section(ui, col, y, "Folders", "File and folder names inside these are searchable. Orbit never reads what is in the files.");
         let folders = sh.settings.folders.clone().unwrap_or_default();
         for (i, f) in folders.iter().enumerate() {
             let r = R::new(col.x, y, col.w, 42.0);
-            ui.p.fill(r, 8.0, alpha(t.raised, 0.8));
+            look::card(ui.p, r, 8.0, &t);
             let root = ix.roots.iter().find(|r| r.path == *f);
             let (note, c) = match root {
                 Some(r) if !r.found => ("Not found".to_string(), t.danger),
@@ -343,11 +445,11 @@ impl SettingsView {
         let mut changed = ui.toggle("recent", R::new(col.x, y, col.w, 50.0), "Recent files", "Include documents you opened lately, wherever they are.", &mut sh.settings.recent_files);
         y += 72.0;
 
-        y = self.section(ui, col, y, "Websites", "");
+        y = section(ui, col, y, "Websites", "");
         let sites = sh.settings.sites.clone();
         for (i, s) in sites.iter().enumerate() {
             let r = R::new(col.x, y, col.w, 42.0);
-            ui.p.fill(r, 8.0, alpha(t.raised, 0.8));
+            look::card(ui.p, r, 8.0, &t);
             ui.p.icon(Icon::Globe, r.x + 14.0, r.y + 12.0, 18.0, t.muted);
             ui.p.text(&s.name, R::new(r.x + 44.0, r.y, r.w * 0.4 - 50.0, r.h), 13.5, Weight::Regular, Align::Left, t.text);
             ui.p.text(&s.url, R::new(r.x + r.w * 0.4, r.y, r.w * 0.6 - 50.0, r.h), 12.5, Weight::Regular, Align::Left, t.muted);
@@ -391,11 +493,43 @@ impl SettingsView {
 
     fn appearance(&mut self, ui: &mut Ui, sh: &mut Shared, col: R, y: f32, acts: &mut Vec<Action>) -> f32 {
         let t = ui.t;
-        let mut y = self.title(ui, col, y, "Appearance");
-        y = self.section(ui, col, y, "Accent color", "");
-        let mut x = col.x;
+        let before = sh.settings.clone();
+        let mut y = title(ui, col, y, "Appearance");
+
+        // Each style is shown as a small window made of it.
+        let gap = 12.0;
+        let w = (col.w - 3.0 * gap) / 4.0;
+        for (n, (style, name)) in Style::LIST.iter().enumerate() {
+            let r = R::new(col.x + n as f32 * (w + gap), y, w, 132.0);
+            let i = id(name);
+            let resp = ui.hit(i, r);
+            let on = sh.settings.style == *style;
+            let k = ui.s.anim(i, if on { 1.0 } else if resp.hover { 0.35 } else { 0.0 }, 22.0);
+            let shot = R::new(r.x + 4.0, r.y + 4.0, r.w - 8.0, 98.0);
+            let corner = t.radius(12.0, shot);
+            ui.p.stroke(shot.inset(-4.0), corner + 4.0, 2.0, alpha(t.accent, k));
+            preview(ui.p, shot, &Theme::new(&Settings { style: *style, ..sh.settings.clone() }, t.light, false));
+            ui.p.text(name, R::new(r.x, shot.bottom() + 8.0, r.w, 20.0), 13.0, Weight::Medium, Align::Center, if on { t.text } else { t.muted });
+            ui.focus_ring(i, r, 8.0);
+            if resp.clicked {
+                sh.settings.style = *style;
+            }
+        }
+        y += 150.0;
+
+        let x = col.x + 150.0;
+        let label = |ui: &Ui, y: f32, s: &str| ui.p.text(s, R::new(col.x, y, 146.0, 36.0), 14.0, Weight::Regular, Align::Left, t.text);
+        label(ui, y, "Mode");
+        let modes = [Mode::Dark, Mode::Light, Mode::System];
+        if let Some(n) = ui.segments("mode", x, y, &["Dark", "Light", "Match Windows"], at(&modes, sh.settings.mode)) {
+            sh.settings.mode = modes[n];
+        }
+        y += 60.0;
+
+        y = section(ui, col, y, "Accent color", "");
+        let mut ax = col.x;
         for (name, hex) in ACCENTS {
-            let r = R::new(x, y, 72.0, 70.0);
+            let r = R::new(ax, y, 72.0, 70.0);
             let i = id(name);
             let resp = ui.hit(i, r);
             let on = sh.settings.accent.eq_ignore_ascii_case(hex);
@@ -410,44 +544,92 @@ impl SettingsView {
             if resp.clicked {
                 sh.settings.accent = hex.to_string();
                 self.accent_text = None;
-                acts.push(Action::SettingsChanged);
             }
-            x += 76.0;
-            if x + 72.0 > col.right() {
-                x = col.x;
+            ax += 76.0;
+            if ax + 72.0 > col.right() {
+                ax = col.x;
                 y += 76.0;
             }
         }
-        if x > col.x {
+        if ax > col.x {
             y += 84.0;
         }
-        ui.p.text("Custom", R::new(col.x, y, 70.0, 34.0), 14.0, Weight::Regular, Align::Left, t.text);
+        label(ui, y, "Custom");
         let mut text = self.accent_text.clone().unwrap_or_else(|| sh.settings.accent.clone());
-        let e = ui.text_field("accent", R::new(col.x + 72.0, y, 130.0, 34.0), &mut text, "#F0B45A", 13.5, true);
+        let e = ui.text_field("accent", R::new(x, y, 130.0, 34.0), &mut text, "#F0B45A", 13.5, true);
         let ok = parse_color(&text);
         if e.changed {
             if ok.is_some() {
                 sh.settings.accent = format!("#{}", text.trim().trim_start_matches('#').to_uppercase());
-                acts.push(Action::SettingsChanged);
             }
             self.accent_text = Some(text.clone());
         } else if !e.focused {
             self.accent_text = None;
         }
-        if let (Some(c), true) = (ok, true) {
-            ui.p.fill(R::new(col.x + 214.0, y + 5.0, 24.0, 24.0), 12.0, [c[0], c[1], c[2], 1.0]);
+        if let Some(c) = ok {
+            ui.p.fill(R::new(x + 142.0, y + 5.0, 24.0, 24.0), 12.0, [c[0], c[1], c[2], 1.0]);
         } else {
-            ui.p.text("Use six digits, such as #6DB9EE.", R::new(col.x + 214.0, y, 260.0, 34.0), 12.5, Weight::Regular, Align::Left, t.danger);
+            ui.p.text("Use six digits, such as #6DB9EE.", R::new(x + 142.0, y, 260.0, 34.0), 12.5, Weight::Regular, Align::Left, t.danger);
         }
-        y += 58.0;
-        let hint = if sh.backdrop { "Let a blurred hint of the desktop through." } else { "Let a hint of the desktop through. Blur needs Windows 11." };
-        let mut changed = ui.toggle("transparency", R::new(col.x, y, col.w, 50.0), "Transparency", hint, &mut sh.settings.transparency);
-        y += 58.0;
-        changed |= ui.toggle("animations", R::new(col.x, y, col.w, 50.0), "Animations", "Also off when Windows animation effects are off.", &mut sh.settings.animations);
-        if changed {
-            acts.push(Action::SettingsChanged);
+        y += 60.0;
+
+        y = section(ui, col, y, "Surface", "");
+        if sh.settings.style == Style::Soft {
+            y += ui.p.para("Soft is shaped by its own shadows, so it is always solid.", col.x, y, col.w, 13.0, t.muted) + 16.0;
+        } else {
+            let hint = if sh.backdrop { "Let a blurred hint of the desktop through." } else { "Let a hint of the desktop through. Blur needs Windows 11." };
+            ui.toggle("transparency", R::new(col.x, y, col.w, 50.0), "Transparency", hint, &mut sh.settings.transparency);
+            y += 58.0;
+            if sh.settings.transparency && sh.backdrop {
+                let mut clear = 1.0 - sh.settings.opacity;
+                y = percent(ui, col, x, y, "Strength", &mut clear, (0.0, 1.0 - MIN_OPACITY, 0.02));
+                sh.settings.opacity = 1.0 - clear;
+            }
         }
-        y + 60.0
+        y = percent(ui, col, x, y, "Roundness", &mut sh.settings.corners, (0.0, 2.0, 0.1));
+        y += 14.0;
+
+        y = section(ui, col, y, "Size and place", "");
+        label(ui, y, "Size");
+        let zooms = [0.9, 1.0, 1.1, 1.25, 1.4];
+        let near = (0..zooms.len()).min_by_key(|&n| ((zooms[n] - sh.settings.zoom).abs() * 1000.0) as i32).unwrap_or(1);
+        if let Some(n) = ui.segments("zoom", x, y, &["90%", "100%", "110%", "125%", "140%"], near) {
+            sh.settings.zoom = zooms[n];
+        }
+        y += 48.0;
+        label(ui, y, "Result spacing");
+        let spacings = [Spacing::Compact, Spacing::Regular, Spacing::Roomy];
+        if let Some(n) = ui.segments("spacing", x, y, &["Compact", "Regular", "Roomy"], at(&spacings, sh.settings.spacing)) {
+            sh.settings.spacing = spacings[n];
+        }
+        y += 48.0;
+        label(ui, y, "Palette opens");
+        if let Some(n) = ui.segments("place", x, y, &["Near the top", "In the middle"], sh.settings.centered as usize) {
+            sh.settings.centered = n == 1;
+        }
+        y += 62.0;
+
+        y = section(ui, col, y, "Motion", "");
+        ui.toggle("animations", R::new(col.x, y, col.w, 50.0), "Animations", "Also off when Windows animation effects are off.", &mut sh.settings.animations);
+        y += 58.0;
+        if sh.settings.animations {
+            label(ui, y, "Speed");
+            let speeds = [0.55, 1.0, 1.8];
+            let near = (0..3).min_by_key(|&n| ((speeds[n] - sh.settings.motion).abs() * 1000.0) as i32).unwrap_or(1);
+            if let Some(n) = ui.segments("motion", x, y, &["Gentle", "Normal", "Quick"], near) {
+                sh.settings.motion = speeds[n];
+            }
+            y += 56.0;
+        }
+        let rw = ui.button_width("Reset appearance", true);
+        if ui.button("look-reset", R::new(col.x, y, rw, 34.0), "Reset appearance", Some(Icon::Undo), Look::Quiet) {
+            sh.settings.reset_appearance();
+            self.accent_text = None;
+        }
+        if sh.settings != before {
+            acts.push(Action::AppearanceChanged);
+        }
+        y + 50.0
     }
 
     fn record(&mut self, ui: &mut Ui, acts: &mut Vec<Action>) {
@@ -479,12 +661,12 @@ impl SettingsView {
 
     fn general(&mut self, ui: &mut Ui, sh: &mut Shared, col: R, y: f32, acts: &mut Vec<Action>) -> f32 {
         let t = ui.t;
-        let mut y = self.title(ui, col, y, "General");
-        y = self.section(ui, col, y, "Palette shortcut", "Opens search from anywhere in Windows.");
+        let mut y = title(ui, col, y, "General");
+        y = section(ui, col, y, "Palette shortcut", "Opens search from anywhere in Windows.");
         let r = R::new(col.x, y, 230.0, 42.0);
         let label = if self.recording { "Press the new keys" } else { sh.settings.hotkey.as_str() };
-        ui.p.fill(r, 8.0, alpha(t.raised, 1.2));
-        ui.p.stroke(r, 8.0, if self.recording { 1.6 } else { 1.0 }, if self.recording { t.accent } else { t.line });
+        look::well(ui.p, r, 8.0, &t);
+        ui.p.stroke(r, t.radius(8.0, r), if self.recording { 1.6 } else { 1.0 }, if self.recording { t.accent } else { t.line });
         ui.p.text(label, r, 15.0, Weight::Medium, Align::Center, if self.recording { t.accent } else { t.text });
         let was = self.recording;
         let cw = ui.button_width(if was { "Cancel" } else { "Change" }, false);
@@ -508,14 +690,14 @@ impl SettingsView {
         }
         y += 18.0;
 
-        y = self.section(ui, col, y, "Startup", "");
+        y = section(ui, col, y, "Startup", "");
         let mut auto = sh.autostart;
         if ui.toggle("autostart", R::new(col.x, y, col.w, 50.0), "Start with Windows", "Orbit waits quietly in the tray until you call it.", &mut auto) {
             acts.push(Action::Autostart(auto));
         }
         y += 70.0;
 
-        y = self.section(ui, col, y, "Restoring workspaces", "");
+        y = section(ui, col, y, "Restoring workspaces", "");
         let mut changed = ui.toggle("launch", R::new(col.x, y, col.w, 50.0), "Open apps that are closed", "When off, only windows that are already open are moved.", &mut sh.settings.launch_missing);
         y += 58.0;
         changed |= ui.toggle("args", R::new(col.x, y, col.w, 50.0), "Reopen documents", "Start apps with the same file or options they had when you saved.", &mut sh.settings.reuse_arguments);
@@ -524,7 +706,7 @@ impl SettingsView {
         }
         y += 74.0;
 
-        y = self.section(ui, col, y, "Your data", "Settings and workspaces are stored only on this PC.");
+        y = section(ui, col, y, "Your data", "Settings and workspaces are stored only on this PC.");
         let bw = ui.button_width("Open data folder", true);
         if ui.button("data", R::new(col.x, y, bw, 34.0), "Open data folder", Some(Icon::FolderOpen), Look::Plain) {
             acts.push(Action::OpenData);
@@ -532,6 +714,35 @@ impl SettingsView {
         ui.p.text(concat!("Orbit ", env!("CARGO_PKG_VERSION")), R::new(col.right() - 160.0, y, 160.0, 34.0), 12.5, Weight::Regular, Align::Right, t.faint);
         y + 44.0
     }
+}
+
+fn at<T: PartialEq>(list: &[T], v: T) -> usize {
+    list.iter().position(|x| *x == v).unwrap_or(0)
+}
+
+/// A labelled slider that shows its value. Returns the next free line.
+fn percent(ui: &mut Ui, col: R, x: f32, y: f32, label: &str, v: &mut f32, (min, max, step): (f32, f32, f32)) -> f32 {
+    let t = ui.t;
+    ui.p.text(label, R::new(col.x, y, 146.0, 36.0), 14.0, Weight::Regular, Align::Left, t.text);
+    let w = (col.right() - x - 60.0).min(300.0);
+    ui.slider(label, R::new(x, y, w, 36.0), v, min, max, step);
+    ui.p.text(&format!("{:.0}%", *v * 100.0), R::new(x + w + 14.0, y, 50.0, 36.0), 13.0, Weight::Regular, Align::Left, t.muted);
+    y + 48.0
+}
+
+/// A small window in the given theme.
+fn preview(p: &Painter, r: R, t: &Theme) {
+    let corner = t.radius(10.0, r);
+    look::background(p, r, corner, t);
+    look::window_edge(p, r, corner, t);
+    let x = r.x + 14.0;
+    let w = r.w - 28.0;
+    p.fill(R::new(x, r.y + 15.0, w * 0.46, 6.0), 3.0, t.text);
+    p.fill(R::new(r.right() - 26.0, r.y + 12.0, 12.0, 12.0), 6.0, t.fill);
+    look::card(p, R::new(x, r.y + 33.0, w, 25.0), 7.0, t);
+    p.fill(R::new(x + 9.0, r.y + 43.0, w * 0.55, 5.0), 2.5, t.muted);
+    look::control(p, R::new(x, r.y + 68.0, w * 0.44, 18.0), 6.0, true, 0.0, t);
+    look::control(p, R::new(x + w * 0.52, r.y + 68.0, w * 0.44, 18.0), 6.0, false, 0.0, t);
 }
 
 pub fn next_name(list: &[Workspace]) -> String {

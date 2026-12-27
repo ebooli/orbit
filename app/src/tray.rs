@@ -69,14 +69,18 @@ pub enum Choice {
     Workspace(usize),
 }
 
-/// Asks Windows for dark menus. Undocumented but stable since Windows 10 1903; without it the
+/// Asks Windows for menus that match the theme. Undocumented but stable since Windows 10 1903; without it the
 /// menu is simply light.
-pub fn dark_menus() {
+pub fn dark_menus(dark: bool) {
     unsafe {
         if let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
             if let Some(f) = GetProcAddress(ux, windows::core::PCSTR(135 as _)) {
                 let set: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
-                set(2);
+                set(if dark { 2 } else { 3 });
+            }
+            if let Some(f) = GetProcAddress(ux, windows::core::PCSTR(136 as _)) {
+                let refresh: extern "system" fn() = std::mem::transmute(f);
+                refresh();
             }
         }
     }
