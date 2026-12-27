@@ -362,7 +362,7 @@ mod tests {
     #[test]
     fn requests() {
         let q = question(&Context::default(), "hello");
-        let r = request(Model::Opus, &[q.clone()]);
+        let r = request(Model::Opus, std::slice::from_ref(&q));
         assert_eq!((r["model"].as_str(), r["fallbacks"].as_str()), (Some("claude-opus-5-6"), Some("default")));
         assert!(request(Model::Haiku, &[q]).get("fallbacks").is_none());
         assert!(looks_like_key("sk-ant-api03-abcdefghijklmnop_-") && !looks_like_key("sk-ant-admin01-abcdefghijklmnop") && !looks_like_key("hello there"));

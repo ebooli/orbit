@@ -1,3 +1,4 @@
+use crate::project::Project;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +93,12 @@ pub struct Workspace {
     pub windows: Vec<SavedWindow>,
     pub minimize_others: bool,
     pub saved_at: u64,
+    /// What else happens when this opens.
+    #[serde(skip_serializing_if = "Project::is_empty")]
+    pub project: Project,
+    /// Made by showing Orbit what to do, so it only holds what was opened or moved.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub routine: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

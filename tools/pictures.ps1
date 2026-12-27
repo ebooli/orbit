@@ -30,7 +30,7 @@ Start-Process $Exe '--background'
 Start-Sleep 5
 Start-Process $Exe '--save Writing'
 Start-Sleep 3
-Start-Process $Exe
+Start-Process $Exe '--palette'
 Start-Sleep 3
 Save-Screen 'palette'
 [System.Windows.Forms.SendKeys]::SendWait('note')
@@ -47,7 +47,7 @@ foreach ($style in 'classic', 'glass', 'soft', 'liquid') {
         Set-Look $style $mode
         Start-Process $Exe '--background'
         Start-Sleep 3
-        Start-Process $Exe
+        Start-Process $Exe '--palette'
         Start-Sleep 2
         Save-Screen "theme-$style-$mode"
         Start-Process $Exe '--quit'

@@ -4,6 +4,7 @@ use crate::shell::InstalledApp;
 use crate::util::*;
 use crate::wm;
 use orbit_core::history::{self, Snapshot};
+use orbit_core::model::AppRef;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
@@ -17,6 +18,8 @@ pub enum Ask {
 
 pub enum Got {
     All(Vec<Snapshot>),
+    /// Apps in the history, the most used first.
+    Apps(Vec<AppRef>),
     Moment(u64, Option<Snapshot>),
     /// The layout from before the PC restarted.
     Restart(Snapshot),
@@ -31,8 +34,11 @@ pub fn start(dir: PathBuf, reply: impl Fn(Got) + Send + 'static) -> Sender<Ask> 
         .spawn(move || {
             com_init();
             history::prune(&dir, history::day_of(now_secs(), local_offset()));
+            let mut used = history::Familiar::default();
             let mut last = {
                 let all = history::load(&dir);
+                all.iter().for_each(|s| used.count(s));
+                reply(Got::Apps(used.ranked()));
                 if let Some(s) = history::before_restart(&all) {
                     let recent = now_secs().saturating_sub(s.at) < 3 * 86_400;
                     if recent && wm::session_started().is_some_and(|t| t > s.at) && history::mostly_gone(s, &wm::running()) {
@@ -59,12 +65,16 @@ pub fn start(dir: PathBuf, reply: impl Fn(Got) + Send + 'static) -> Sender<Ask> 
                             history::prune(&dir, today);
                             day = today;
                         }
+                        used.count(&s);
+                        reply(Got::Apps(used.ranked()));
                         last = Some(s);
                     }
                     Ask::Load => reply(Got::All(history::load(&dir))),
                     Ask::Go(t) => reply(Got::Moment(t, history::at(&history::load(&dir), t).cloned())),
                     Ask::Forget => {
                         last = None;
+                        used = Default::default();
+                        reply(Got::Apps(vec![]));
                         reply(match history::forget(&dir) {
                             Ok(()) => Got::Forgotten,
                             Err(e) => Got::Failed(e.to_string()),

@@ -1,6 +1,6 @@
 //! Installed apps, recent files, icons and launching, through the Windows shell.
 use crate::util::*;
-use orbit_core::model::AppRef;
+use orbit_core::model::{AppRef, Workspace};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use windows::core::{w, Interface, HSTRING, PCWSTR};
@@ -10,6 +10,7 @@ use windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath;
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, WIN32_FIND_DATAW};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO, SW_SHOWNORMAL};
 
@@ -123,6 +124,11 @@ pub fn recent_dir() -> Option<PathBuf> {
 
 /// Most recent first.
 pub fn recent_files(limit: usize) -> Vec<PathBuf> {
+    recent_since(std::time::SystemTime::UNIX_EPOCH, limit)
+}
+
+/// Documents used after a moment, most recent first.
+pub fn recent_since(start: std::time::SystemTime, limit: usize) -> Vec<PathBuf> {
     let Some(dir) = recent_dir() else { return vec![] };
     let mut links: Vec<_> = std::fs::read_dir(dir)
         .into_iter()
@@ -131,6 +137,7 @@ pub fn recent_files(limit: usize) -> Vec<PathBuf> {
         .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
+    links.retain(|l| l.0 >= start);
     links.sort_by_key(|l| std::cmp::Reverse(l.0));
     links
         .into_iter()
@@ -304,11 +311,42 @@ pub fn window_aumid(hwnd: HWND) -> Option<String> {
     }
 }
 
-pub fn pick_folder(owner: Option<HWND>) -> Option<String> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick {
+    Folder,
+    File,
+    Picture,
+    Setup,
+}
+
+/// Lets the person choose one existing file or folder.
+pub fn pick(owner: Option<HWND>, what: Pick, title: PCWSTR) -> Option<String> {
+    let types = match what {
+        Pick::Folder | Pick::File => None,
+        Pick::Picture => Some(COMDLG_FILTERSPEC { pszName: w!("Pictures"), pszSpec: w!("*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.heic") }),
+        Pick::Setup => Some(COMDLG_FILTERSPEC { pszName: w!("Orbit setups"), pszSpec: w!("*.orbit") }),
+    };
     unsafe {
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        dlg.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
-        dlg.SetTitle(w!("Choose a folder to search")).ok()?;
+        dlg.SetOptions(FOS_FORCEFILESYSTEM | if what == Pick::Folder { FOS_PICKFOLDERS } else { FOS_FILEMUSTEXIST }).ok()?;
+        if let Some(t) = types {
+            dlg.SetFileTypes(&[t]).ok()?;
+        }
+        dlg.SetTitle(title).ok()?;
+        dlg.Show(owner).ok()?;
+        dlg.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(take_pwstr)
+    }
+}
+
+/// Asks where to save a setup. Windows itself asks before replacing a file.
+pub fn pick_save(owner: Option<HWND>, name: &str) -> Option<String> {
+    unsafe {
+        let dlg: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dlg.SetOptions(FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST).ok()?;
+        dlg.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Orbit setups"), pszSpec: w!("*.orbit") }]).ok()?;
+        dlg.SetDefaultExtension(w!("orbit")).ok()?;
+        dlg.SetFileName(&h(name)).ok()?;
+        dlg.SetTitle(w!("Share this setup")).ok()?;
         dlg.Show(owner).ok()?;
         dlg.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(take_pwstr)
     }
@@ -320,15 +358,33 @@ pub fn launch_target(app: &AppRef, installed: &[InstalledApp]) -> Option<(String
     if let Some(id) = own_id {
         return installed.iter().find(|i| i.id.eq_ignore_ascii_case(id)).map(|i| (i.target(), false));
     }
-    if Path::new(&app.exe).is_file() {
+    // A shared setup only knows a file name, which must never be looked up in the current folder.
+    if Path::new(&app.exe).is_absolute() && Path::new(&app.exe).is_file() {
         return Some((app.exe.clone(), true));
     }
+    self::installed(app, installed).map(|i| (i.target(), false))
+}
+
+/// The Start menu entry for an app, even if the app has moved since.
+pub fn installed<'a>(app: &AppRef, list: &'a [InstalledApp]) -> Option<&'a InstalledApp> {
     let file = |p: &str| p.rsplit('\\').next().unwrap_or(p).to_lowercase();
     let exe = file(&app.exe);
-    installed
-        .iter()
+    list.iter()
         .find(|i| app.aumid.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(&i.id)))
-        .or_else(|| installed.iter().find(|i| !exe.is_empty() && file(&i.exe) == exe))
-        .or_else(|| installed.iter().find(|i| !app.name.is_empty() && i.name.eq_ignore_ascii_case(&app.name)))
-        .map(|i| (i.target(), false))
+        .or_else(|| list.iter().find(|i| !exe.is_empty() && i.exe.eq_ignore_ascii_case(&app.exe)))
+        .or_else(|| list.iter().find(|i| !exe.is_empty() && file(&i.exe) == exe))
+        .or_else(|| list.iter().find(|i| !app.name.is_empty() && i.name.eq_ignore_ascii_case(&app.name)))
+}
+
+/// Fills in where the apps of a shared setup live on this PC. Those that are missing keep only a name.
+pub fn find_apps(ws: &mut Workspace, list: &[InstalledApp]) {
+    for w in &mut ws.windows {
+        if let Some(i) = installed(&w.app, list) {
+            w.app.name = i.name.clone();
+            if !i.exe.is_empty() {
+                w.app.exe = i.exe.clone();
+            }
+            w.app.aumid = i.id.contains('!').then(|| i.id.clone());
+        }
+    }
 }

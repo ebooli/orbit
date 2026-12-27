@@ -1,5 +1,5 @@
 //! The time machine: a week of window layouts, one small file per day.
-use crate::matching::{self, RunningWindow};
+use crate::matching::{self, same_app, RunningWindow};
 use crate::model::*;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -174,6 +174,34 @@ pub fn parse_moment(q: &str, now: u64, offset: i64) -> Option<u64> {
         Some(b) => Some(when(b)).filter(|t| *t <= now),
         // "11 pm" said in the morning means last night.
         None => Some(if when(0) <= now { when(0) } else { when(1) }),
+    }
+}
+
+/// Counts how often each app was part of the layout.
+#[derive(Default)]
+pub struct Familiar {
+    apps: Vec<(AppRef, u32)>,
+}
+
+impl Familiar {
+    pub fn count(&mut self, s: &Snapshot) {
+        let mut seen: Vec<usize> = Vec::new();
+        for w in &s.windows {
+            let n = self.apps.iter().position(|a| same_app(&a.0, &w.app)).unwrap_or_else(|| {
+                self.apps.push((w.app.clone(), 0));
+                self.apps.len() - 1
+            });
+            if !seen.contains(&n) {
+                seen.push(n);
+                self.apps[n].1 += 1;
+            }
+        }
+    }
+    /// The most used first.
+    pub fn ranked(&self) -> Vec<AppRef> {
+        let mut all = self.apps.clone();
+        all.sort_by_key(|a| std::cmp::Reverse(a.1));
+        all.into_iter().map(|a| a.0).collect()
     }
 }
 

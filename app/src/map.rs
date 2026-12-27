@@ -108,5 +108,11 @@ pub fn summary(ws: &Workspace) -> String {
     used.sort_unstable();
     used.dedup();
     let w = plural(ws.windows.len(), "window");
+    let extra = plural(ws.project.open.len(), "file or site").replace("file or sites", "files or sites");
+    let w = match (ws.windows.len(), ws.project.open.len()) {
+        (_, 0) => w,
+        (0, _) => extra,
+        _ => format!("{w}, {extra}"),
+    };
     if used.len() > 1 { format!("{w} across {} monitors", used.len()) } else { w }
 }

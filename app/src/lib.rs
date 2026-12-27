@@ -3,12 +3,14 @@
 pub mod ai;
 pub mod app;
 pub mod clipboard;
+pub mod desktop;
 pub mod gfx;
 pub mod icons;
 pub mod index;
 pub mod look;
 pub mod map;
 pub mod palette;
+pub mod project;
 pub mod recorder;
 pub mod settings;
 pub mod shell;

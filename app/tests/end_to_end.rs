@@ -166,12 +166,34 @@ fn a_whole_session() {
     o.tell(&["--undo"]);
     until("the restore to be undone", 20_000, || (place().0, place().1) == (300, 250));
 
+    // Shown once, a routine holds only the window that was moved, and runs by name.
+    std::thread::sleep(Duration::from_millis(1500));
+    let other = Kill(Command::new(testwin()).args(["orbit-e2e-other", "700", "90", "300", "200"]).spawn().unwrap());
+    std::thread::sleep(Duration::from_millis(1500));
+    o.tell(&["--teach"]);
+    std::thread::sleep(Duration::from_millis(1500));
+    unsafe { SetWindowPos(find().unwrap(), None, 60, 420, 350, 260, SWP_NOZORDER | SWP_NOACTIVATE).unwrap() };
+    o.tell(&["--learned", "Evening"]);
+    until("the routine to be saved", 8000, || o.json("workspaces.json")["workspaces"][0]["name"] == "Evening");
+    drop(other);
+    let all = o.json("workspaces.json");
+    let titles: Vec<&str> = all["workspaces"][0]["windows"].as_array().unwrap().iter().filter_map(|w| w["title"].as_str()).filter(|t| t.starts_with("orbit-e2e")).collect();
+    assert_eq!((titles, &all["workspaces"][0]["routine"]), (vec!["orbit-e2e"], &serde_json::json!(true)));
+    unsafe { PostMessageW(Some(window(SETTINGS).unwrap()), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
+    until("the settings window to close after teaching", 3000, || !visible(SETTINGS));
+    unsafe { SetWindowPos(find().unwrap(), None, 300, 250, 250, 200, SWP_NOZORDER | SWP_NOACTIVATE).unwrap() };
+    o.tell(&["--restore", "Evening"]);
+    until("the routine to run", 20_000, || place() == (60, 420, 410, 680));
+    std::thread::sleep(Duration::from_millis(1500));
+    o.tell(&["--undo"]);
+    until("the routine to be undone", 20_000, || (place().0, place().1) == (300, 250));
+
     // A second copy hands over to the first and exits.
-    o.tell(&[]);
+    o.tell(&["--palette"]);
     until("the second copy to open the palette", 3000, || visible(PALETTE));
     press(&[VK_ESCAPE]);
     until("the palette to close", 3000, || !visible(PALETTE));
-    o.tell(&["--settings"]);
+    o.tell(&[]);
     until("the settings window", 3000, || visible(SETTINGS));
     std::thread::sleep(Duration::from_millis(500));
     unsafe { PostMessageW(Some(window(SETTINGS).unwrap()), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
@@ -197,7 +219,7 @@ fn a_whole_session() {
     // An app opening arranges the windows, and closing it puts them back.
     let game = dir.join("orbit-e2e-game.exe");
     std::fs::copy(testwin(), &game).unwrap();
-    let id = o.json("workspaces.json")["workspaces"][0]["id"].clone();
+    let id = o.json("workspaces.json")["workspaces"].as_array().unwrap().iter().find(|w| w["name"] == "Zebra desk").unwrap()["id"].clone();
     let when = serde_json::json!({ "app_opens": { "name": "Game", "exe": game, "aumid": null } });
     let rule = serde_json::json!({ "triggers": [{ "id": "t", "when": when, "workspace": id, "put_back": true }] });
     std::fs::write(dir.join("triggers.json"), rule.to_string()).unwrap();

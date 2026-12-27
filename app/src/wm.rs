@@ -1,10 +1,13 @@
 //! Reads the current window layout and puts a saved one back.
+use crate::desktop;
 use crate::shell::{self, InstalledApp};
 use crate::util::*;
 use orbit_core::{
     geometry,
     matching::{self, RunningWindow},
     model::*,
+    project::{is_url, label, same_item},
+    teach::Seen,
 };
 use std::collections::{HashMap, HashSet};
 use std::thread::sleep;
@@ -114,7 +117,7 @@ fn process_info(pid: u32) -> Process {
     }
 }
 
-struct Seen {
+struct Found {
     run: RunningWindow,
     args: String,
 }
@@ -181,7 +184,7 @@ struct Reader {
 }
 
 impl Reader {
-    fn read(&mut self, include_other_desktops: bool) -> Vec<Seen> {
+    fn read(&mut self, include_other_desktops: bool) -> Vec<Found> {
         let mut folders = None;
         app_windows(include_other_desktops)
             .into_iter()
@@ -202,7 +205,7 @@ impl Reader {
                     None
                 };
                 let app = AppRef { name: String::new(), exe: p.exe, aumid: own.or(p.aumid) };
-                Seen { run: RunningWindow { hwnd: key, app, class, title, folder }, args: p.args }
+                Found { run: RunningWindow { hwnd: key, app, class, title, folder }, args: p.args }
             })
             .collect()
     }
@@ -223,6 +226,12 @@ fn display_name(app: &AppRef, title: &str, installed: &[InstalledApp]) -> String
 
 /// Everything about the current layout except a name for it.
 pub fn capture(installed: &[InstalledApp]) -> Workspace {
+    let (monitors, windows) = capture_seen(installed);
+    Workspace { windows: windows.into_iter().map(|w| w.1).collect(), monitors, saved_at: now_secs(), ..Default::default() }
+}
+
+/// The current layout, with the handle of each window.
+pub fn capture_seen(installed: &[InstalledApp]) -> (Vec<Monitor>, Vec<Seen>) {
     let mons = monitors();
     let windows = Reader::default()
         .read(false)
@@ -233,10 +242,10 @@ pub fn capture(installed: &[InstalledApp]) -> Workspace {
             let monitor = if state == ShowState::Maximized { monitor_at(&window_rect(hwnd)?, &mons) } else { monitor_at(&r, &mons) };
             let mut app = s.run.app;
             app.name = display_name(&app, &s.run.title, installed);
-            Some(SavedWindow { app, args: s.args, class: s.run.class, title: s.run.title, folder: s.run.folder, rect: r, state, monitor })
+            Some((s.run.hwnd, SavedWindow { app, args: s.args, class: s.run.class, title: s.run.title, folder: s.run.folder, rect: r, state, monitor }))
         })
         .collect();
-    Workspace { windows, monitors: mons, saved_at: now_secs(), ..Default::default() }
+    (mons, windows)
 }
 
 /// Every open window, on any virtual desktop.
@@ -357,6 +366,8 @@ impl Outcome {
 pub struct Report {
     pub workspace: String,
     pub windows: Vec<(String, Outcome)>,
+    /// Files, websites and settings of a project that did not work, in words.
+    pub trouble: Vec<String>,
 }
 
 impl Report {
@@ -364,7 +375,7 @@ impl Report {
         self.windows.iter().filter(|w| w.1.ok()).count()
     }
     pub fn problems(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+        let mut out = self.trouble.clone();
         for (name, o) in self.windows.iter().filter(|w| !w.1.ok()) {
             let line = format!("{name} {}.", o.explain());
             if !out.contains(&line) {
@@ -499,6 +510,34 @@ fn start(w: &SavedWindow, installed: &[InstalledApp], opt: &Options) -> Result<(
     })
 }
 
+/// Opens the files and websites of a project. Returns the apps that this starts, so that
+/// restoring waits for their windows instead of starting them a second time.
+fn open_items(ws: &Workspace, already: &[RunningWindow], trouble: &mut Vec<String>) -> Vec<AppRef> {
+    let mut starting = Vec::new();
+    for item in &ws.project.open {
+        let shown = |f: &Option<String>| f.as_ref().is_some_and(|f| same_item(f, item));
+        // A folder that is open needs no second window, and one in the layout is opened with it.
+        if already.iter().any(|w| shown(&w.folder)) || ws.windows.iter().any(|w| shown(&w.folder)) {
+            continue;
+        }
+        if !is_url(item) && !item.starts_with(r"\\") && !std::path::Path::new(item).exists() {
+            trouble.push(format!("{} is no longer there.", label(item)));
+            continue;
+        }
+        // Someone may have used another app for this file than the one Windows would pick.
+        let user = ws.windows.iter().find(|w| !is_url(item) && w.args.contains(item.as_str()) && std::path::Path::new(&w.app.exe).is_absolute());
+        let done = match user {
+            Some(w) if std::path::Path::new(&w.app.exe).is_file() => shell::open(&w.app.exe, &format!("\"{item}\"")).map(|_| Some(w.app.clone())),
+            _ => shell::open(item, "").map(|_| desktop::opener(item)),
+        };
+        match done {
+            Ok(app) => starting.extend(app),
+            Err(e) => trouble.push(format!("{} could not be opened: {}", label(item), e.message())),
+        }
+    }
+    starting
+}
+
 struct Pending {
     index: usize,
     launched: Option<Instant>,
@@ -519,6 +558,10 @@ pub fn restore(ws: &Workspace, installed: &[InstalledApp], opt: Options, progres
     let mut result: Vec<Option<Outcome>> = vec![None; total];
     let mut placed: Vec<Option<HWND>> = vec![None; total];
     let mut reader = Reader::default();
+
+    let earlier: Vec<RunningWindow> = if ws.project.open.is_empty() && !ws.minimize_others { Vec::new() } else { reader.read(true).into_iter().map(|s| s.run).collect() };
+    let mut trouble = Vec::new();
+    let starting = open_items(ws, &earlier, &mut trouble);
 
     // First everything that is already open, back to front so the stacking stays familiar.
     let open = reader.read(true);
@@ -556,6 +599,7 @@ pub fn restore(ws: &Workspace, installed: &[InstalledApp], opt: Options, progres
     }
     let mut first_seen: HashMap<isize, Instant> = HashMap::new();
     let mut recheck: Vec<(usize, Instant)> = Vec::new();
+    let mut opened: HashSet<usize> = HashSet::new();
     let mut quiet: Vec<Instant> = vec![Instant::now(); groups.len()];
     while groups.iter().any(|g| !g.is_empty()) || !recheck.is_empty() {
         let mut launched = false;
@@ -565,7 +609,11 @@ pub fn restore(ws: &Workspace, installed: &[InstalledApp], opt: Options, progres
                 if p.launched.is_some() || Instant::now() < quiet[g] {
                     break;
                 }
-                match start(&ws.windows[p.index], installed, &opt) {
+                let w = &ws.windows[p.index];
+                // One of the project's files is already starting this app.
+                let coming = !opened.contains(&g) && w.folder.is_none() && starting.iter().any(|a| matching::same_app(a, &w.app));
+                opened.insert(g);
+                match if coming { Ok(()) } else { start(w, installed, &opt) } {
                     Ok(()) => {
                         p.launched = Some(Instant::now());
                         launched = true;
@@ -640,7 +688,10 @@ pub fn restore(ws: &Workspace, installed: &[InstalledApp], opt: Options, progres
     let mine: HashSet<isize> = placed.iter().flatten().map(|h| h.0 as isize).collect();
     if ws.minimize_others {
         for h in app_windows(false) {
-            if !mine.contains(&(h.0 as isize)) {
+            let id = h.0 as isize;
+            // Windows that the project's own files opened in are part of it.
+            let ours = mine.contains(&id) || earlier.iter().find(|w| w.hwnd == id).is_none_or(|w| starting.iter().any(|a| matching::same_app(a, &w.app)));
+            if !ours {
                 unsafe {
                     let _ = ShowWindowAsync(h, SW_SHOWMINNOACTIVE);
                 }
@@ -664,6 +715,7 @@ pub fn restore(ws: &Workspace, installed: &[InstalledApp], opt: Options, progres
         }
     }
     Report {
+        trouble,
         workspace: ws.name.clone(),
         windows: ws.windows.iter().zip(result).map(|(w, o)| (w.app.name.clone(), o.unwrap_or(Outcome::NoWindow))).collect(),
     }

@@ -4,16 +4,19 @@ A small Windows utility that searches your PC and looks after your windows:
 
 - **Command palette.** Press Alt+Space anywhere and search your apps, chosen folders, recent files, websites and workspaces.
 - **Workspaces.** Save which windows are open and where they are, then bring the whole layout back later.
+- **Projects.** A workspace can also open files, folders and websites, and switch the wallpaper, accent color and sound output.
+- **Routines.** Show Orbit something once, such as opening your morning apps and placing them, then run it by name.
+- **Shared setups.** Save a workspace as a small file. On another PC, Orbit rebuilds it with the apps that are there.
 - **Time machine.** Orbit remembers how your windows were arranged for 7 days. Scrub back to any moment, or type a time such as `3pm` or `20 min ago` in the palette. After a restart it offers the layout from before.
 - **Triggers.** Restore a workspace by itself when an app opens or the number of monitors changes, and put everything back when the app closes.
 - **AI helper.** Off until you turn it on. Ask for things in your own words, such as "put my browser on the left and my notes on the right". Orbit shows each step first, and nothing happens until you agree.
 - **Themes.** Classic, glass, soft and liquid glass, each dark or light, with your own accent color, roundness, size, spacing and speed.
 
-It is one program of about 1 MB. There is no installer, and it needs no other software.
+It is one program of less than 2 MB. There is no installer, and it needs no other software.
 
 ## Using it
 
-Run `orbit.exe`. It lives in the system tray. Settings open the first time.
+Run `orbit.exe` to open Orbit's window. Closing it leaves Orbit in the system tray, and running it again brings the window back.
 
 | Key | In the palette |
 | --- | --- |
@@ -28,7 +31,7 @@ Type `save` and a name to save the current layout. Using the same name again rep
 
 If another program already uses Alt+Space, Orbit picks Ctrl+Shift+Space on first run. You can change the shortcut in settings.
 
-From a terminal or a shortcut: `orbit --restore NAME`, `orbit --save NAME`, `orbit --undo`, `orbit --settings`, `orbit --quit`.
+From a terminal or a shortcut: `orbit --restore NAME`, `orbit --save NAME`, `orbit --undo`, `orbit --palette`, `orbit --quit`.
 
 ## How restoring works
 
@@ -38,6 +41,14 @@ From a terminal or a shortcut: `orbit --restore NAME`, `orbit --save NAME`, `orb
 - Monitors are recognized by their hardware identity. If one is unplugged or has a different size or scale, its windows are resized to fit another monitor and kept on screen.
 - The last restore can be undone from the palette. Apps it opened stay open, because closing them could lose your work.
 - Triggers react when an app starts, not when a program that is already running opens another window.
+
+## Projects, routines and shared setups
+
+- To turn a workspace into a project, choose **Edit** on it. Undoing the restore also brings back the earlier wallpaper, accent color and sound output. Files and websites stay open.
+- To teach a routine, choose **Teach a routine**, do it, then open the palette and choose **Finish the routine**. Orbit compares your windows before and after, and notes the documents Windows lists as recent and what you opened through Orbit. It does not record clicks or typing, and it cannot see websites you open in the browser yourself. You can edit the result.
+- To share, choose the share button on a workspace. The `.orbit` file holds its name, app names, window places, websites and the accent color. It has no file paths, folders, window titles or device names. Website addresses go in whole, so check them for anything private first.
+- Opening someone's setup shows what is in it before anything is added. A setup can only name apps and web addresses. It cannot carry a program or command line.
+- Windows has no official way for a program to switch the sound output, so Orbit uses the unofficial one that other audio switchers use.
 
 ### Known limits
 

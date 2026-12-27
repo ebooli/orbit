@@ -1,7 +1,8 @@
 //! Drives real windows. Runs on Windows only, one test at a time, because the tests share a desktop.
 #![cfg(windows)]
-use orbit::{shell, util, wm};
+use orbit::{desktop, shell, util, wm};
 use orbit_core::model::*;
+use orbit_core::project::Project;
 use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -9,6 +10,10 @@ use windows::core::HSTRING;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Here as well, so that the window tests cover everything without another step in the workflow.
+#[path = "ai.rs"]
+mod ai;
 
 static DESKTOP: Mutex<()> = Mutex::new(());
 
@@ -311,4 +316,82 @@ fn shortcuts_and_file_lists() {
     assert!(items.iter().all(|i| std::path::Path::new(&i.target()).exists()));
     assert!(orbit::index::list_files(&dir, 2).1);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_project_opens_its_file_once_and_in_place() {
+    let _d = desktop();
+    let dir = std::env::temp_dir().join(format!("orbit-project-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("plan for monday.txt");
+    std::fs::write(&file, "x").unwrap();
+    let title = file.to_string_lossy().to_string();
+    let win = Win::open(&title, [60, 70, 420, 300], &[]);
+    let mut ws = capture(&[&title]);
+    ws.windows[0].args = format!("\"{title}\"");
+    let gone = dir.join("gone.txt").to_string_lossy().to_string();
+    ws.project = Project { open: vec![title.clone(), gone], ..Default::default() };
+    drop(win);
+    let r = restore(&ws);
+    let count = wm::running().iter().filter(|w| w.title == title).count();
+    let at = rect(&title);
+    close(&title);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(count, 1);
+    assert!(at.close_to(&Rect::new(60, 70, 480, 370), 2), "{at:?}");
+    assert_eq!((r.restored(), r.trouble.len()), (1, 1), "{r:?}");
+    assert!(r.problems()[0].contains("gone.txt"));
+}
+
+#[test]
+fn wallpaper_and_sound_can_be_read_and_put_back() {
+    let _d = desktop();
+    let dir = std::env::temp_dir().join(format!("orbit-wall-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The smallest picture Windows accepts: one blue pixel.
+    let mut bmp = b"BM\x3a\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x18\0".to_vec();
+    bmp.extend([0u8; 24]);
+    bmp.extend([200, 80, 30, 0]);
+    let picture = dir.join("blue.bmp").to_string_lossy().to_string();
+    std::fs::write(&picture, bmp).unwrap();
+    let before = desktop::keep_wallpaper(&dir);
+    desktop::set_wallpaper(&picture).unwrap();
+    let now = desktop::wallpaper().unwrap_or_default();
+    desktop::set_wallpaper(before.as_deref().unwrap_or("")).unwrap();
+    assert!(now.eq_ignore_ascii_case(&picture), "{now}");
+    println!("wallpaper before: {}, sound outputs: {}", before.is_some(), desktop::sounds().len());
+    if let Some(s) = desktop::sound() {
+        desktop::set_sound(&s.id).unwrap();
+        assert_eq!(desktop::sound(), Some(s));
+    }
+}
+
+#[test]
+fn shared_setups_find_apps_but_never_run_files_nearby() {
+    let _d = desktop();
+    let list = vec![shell::InstalledApp { name: "Paint".into(), id: "Paint".into(), exe: r"C:\Apps\paint.exe".into() }];
+    let win = |name: &str, exe: &str| SavedWindow { app: AppRef { name: name.into(), exe: exe.into(), aumid: None }, ..Default::default() };
+    let mut ws = Workspace { windows: vec![win("Malen", "paint.exe"), win("Evil", "evil.exe")], ..Default::default() };
+    shell::find_apps(&mut ws, &list);
+    assert_eq!(ws.windows[0].app.exe, r"C:\Apps\paint.exe");
+    // A program of that name next to a downloaded setup must not count as the app.
+    let dir = std::env::temp_dir().join(format!("orbit-near-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("evil.exe"), "x").unwrap();
+    let was = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&dir).unwrap();
+    let target = shell::launch_target(&ws.windows[1].app, &list);
+    std::env::set_current_dir(was).unwrap();
+    assert_eq!(target, None);
+}
+
+#[test]
+fn setup_files_can_be_claimed_and_released() {
+    let _d = desktop();
+    let was = desktop::opens_setups();
+    assert!(desktop::set_opens_setups(true) && desktop::opens_setups());
+    assert!(desktop::set_opens_setups(false) && !desktop::opens_setups());
+    if was {
+        desktop::set_opens_setups(true);
+    }
 }

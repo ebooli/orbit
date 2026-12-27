@@ -3,6 +3,7 @@ use crate::app::{Action, Shared};
 use crate::gfx::*;
 use crate::look;
 use crate::map;
+use crate::project::{self, ProjectEditor};
 use crate::timeline::Timeline;
 use crate::triggers::TriggersPage;
 use crate::ui::*;
@@ -60,6 +61,9 @@ pub struct SettingsView {
     entered: Option<Page>,
     timeline: Timeline,
     triggers: TriggersPage,
+    project: ProjectEditor,
+    /// How tall the open card turned out to be.
+    open_h: f32,
 }
 
 fn ago(then: u64) -> String {
@@ -96,6 +100,14 @@ impl SettingsView {
     pub fn shown(&mut self) {
         self.entered = None;
         self.timeline.reset();
+    }
+
+    /// Opens a new routine for a look, ready to be named.
+    pub fn review(&mut self, ws: &Workspace, s: &mut UiState) {
+        self.expanded = Some(ws.id.clone());
+        s.focus = Some(id("rename"));
+        s.select_all(id("rename"), &ws.name);
+        self.rename = Some((ws.id.clone(), ws.name.clone()));
     }
 
     pub fn go(&mut self, page: Page) {
@@ -232,7 +244,32 @@ impl SettingsView {
             acts.push(Action::Save(name));
             self.new_name.clear();
         }
-        y += 58.0;
+        y += 46.0;
+        let (tw, ow) = (ui.button_width("Teach a routine", true), ui.button_width("Open a shared setup", true));
+        if sh.teaching {
+            ui.p.icon(Icon::Record, col.x + 2.0, y + 8.0, 16.0, t.accent);
+            ui.p.text("Watching what you do", R::new(col.x + 28.0, y, 170.0, 32.0), 13.0, Weight::Medium, Align::Left, t.text);
+            let fw = ui.button_width("Finish", false);
+            if ui.button("teach-done", R::new(col.x + 180.0, y, fw, 32.0), "Finish", None, Look::Primary) {
+                acts.push(Action::Learned(None));
+            }
+            if ui.button("teach-stop", R::new(col.x + 186.0 + fw, y, ui.button_width("Stop without saving", false), 32.0), "Stop without saving", None, Look::Quiet) {
+                acts.push(Action::Forgot);
+            }
+        } else {
+            if ui.button("teach", R::new(col.x, y, tw, 32.0), "Teach a routine", Some(Icon::Record), Look::Quiet) {
+                acts.push(Action::Teach);
+            }
+            if ui.button("setup", R::new(col.x + tw + 6.0, y, ow, 32.0), "Open a shared setup", Some(Icon::Download), Look::Quiet) {
+                acts.push(Action::PickSetup);
+            }
+        }
+        y += 46.0;
+        if let Some(ws) = &sh.shared {
+            y = project::shared(ui, sh, ws, col, y, acts);
+        } else {
+            ui.s.set_anim(id("shared-map"), 0.0);
+        }
 
         if sh.workspaces.workspaces.is_empty() {
             let r = R::new(col.x, y, col.w, 236.0);
@@ -251,7 +288,8 @@ impl SettingsView {
         for ws in &list {
             let open = self.expanded.as_ref() == Some(&ws.id);
             let k = ui.s.anim(id(&format!("exp{}", ws.id)), open as u8 as f32, 22.0);
-            let extra = (ws.windows.len() as f32 * 34.0 + 64.0) * k;
+            let full = if open && self.open_h > 0.0 { self.open_h } else { ws.windows.len() as f32 * 34.0 + 330.0 };
+            let extra = full * k;
             let r = R::new(col.x, y, col.w, 118.0 + extra);
             look::card(ui.p, r, 12.0, &t);
             let shown = ui.s.anim(id(&format!("card{}", ws.id)), 1.0, 9.0);
@@ -275,7 +313,7 @@ impl SettingsView {
             }
             let info = match sh.restoring_id.as_ref().filter(|i| **i == ws.id).and(sh.restoring) {
                 Some((done, total)) => format!("Restoring {done} of {total}"),
-                None => format!("{}, saved {}", map::summary(ws), ago(ws.saved_at)),
+                None => format!("{}{}, saved {}", if ws.routine { "Routine, " } else { "" }, map::summary(ws), ago(ws.saved_at)),
             };
             ui.p.text(&info, R::new(x, r.y + 40.0, r.right() - x - 14.0, 20.0), 12.5, Weight::Regular, Align::Left, t.muted);
 
@@ -288,14 +326,21 @@ impl SettingsView {
                 bx += w + 6.0;
                 hit
             };
-            if button(ui, "restore", "Restore", None, Look::Primary) {
+            if button(ui, "restore", if ws.routine { "Run" } else { "Restore" }, None, Look::Primary) {
                 acts.push(Action::Restore(ws.id.clone()));
             }
-            if button(ui, "update", "Update", Some(Icon::Refresh), Look::Plain) {
+            // Updating saves every window, which is not what a routine is.
+            if !ws.routine && button(ui, "update", "Update", None, Look::Plain) {
                 acts.push(Action::Update(ws.id.clone()));
             }
-            if button(ui, "more", if open { "Hide windows" } else { "Edit windows" }, None, Look::Plain) {
+            if button(ui, "more", if open { "Done" } else { "Edit" }, None, Look::Plain) {
                 self.expanded = if open { None } else { Some(ws.id.clone()) };
+                self.open_h = 0.0;
+                self.project = Default::default();
+                acts.push(Action::LoadProject);
+            }
+            if button(ui, "share", "", Some(Icon::Share), Look::Quiet) {
+                acts.push(Action::Share(ws.id.clone()));
             }
             if button(ui, "ren", "", Some(Icon::Pencil), Look::Quiet) {
                 ui.s.focus = Some(id("rename"));
@@ -326,6 +371,12 @@ impl SettingsView {
                             acts.push(Action::RemoveWindow(ws.id.clone(), i));
                         }
                         wy += 34.0;
+                    }
+                    wy += 8.0;
+                    ui.p.hline(r.x + 14.0, wy, r.w - 28.0, t.line);
+                    wy = self.project.frame(ui, sh, ws, R::new(r.x + 18.0, wy + 6.0, r.w - 36.0, 0.0), acts);
+                    if open {
+                        self.open_h = wy - r.y - 112.0;
                     }
                 });
             }
@@ -696,6 +747,13 @@ impl SettingsView {
             acts.push(Action::Autostart(auto));
         }
         y += 70.0;
+
+        y = section(ui, col, y, "Shared setups", "A setup holds app names, window places, websites and the accent color. Your files, folders and window titles are never in it.");
+        let mut opens = sh.opens_setups;
+        if ui.toggle("setups", R::new(col.x, y, col.w, 50.0), "Open .orbit files with Orbit", "Double-click a setup to look at it before adding it.", &mut opens) {
+            acts.push(Action::OpensSetups(opens));
+        }
+        y += 74.0;
 
         y = section(ui, col, y, "Restoring workspaces", "");
         let mut changed = ui.toggle("launch", R::new(col.x, y, col.w, 50.0), "Open apps that are closed", "When off, only windows that are already open are moved.", &mut sh.settings.launch_missing);

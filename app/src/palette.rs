@@ -53,6 +53,7 @@ pub struct Palette {
 }
 
 const FIELD: &str = "palette-query";
+const FINISH: &str = "Finish the routine";
 const OFFER: &str = "Restore windows from before the restart";
 
 impl Palette {
@@ -81,7 +82,7 @@ impl Palette {
             .workspaces
             .workspaces
             .iter()
-            .map(|w| Item::new(Kind::Workspace, &w.name, map::summary(w), &format!("ws:{}", w.id)))
+            .map(|w| Item::new(Kind::Workspace, &w.name, if w.routine { format!("Routine, {}", map::summary(w)) } else { map::summary(w) }, &format!("ws:{}", w.id)))
             .collect();
         own.extend(sh.settings.sites.iter().map(|s| Item::new(Kind::Site, &s.name, orbit_core::sites::host_of(&s.url), &s.url)));
         if sh.undo.is_some() {
@@ -94,9 +95,16 @@ impl Palette {
             own.push(Item::new(Kind::Command, "Set up the AI helper", "Ask for things in your own words", "cmd:ai"));
         }
         own.push(Item::new(Kind::Command, "Open time machine", "See how your windows were earlier", "cmd:time"));
+        if sh.teaching {
+            own.push(Item::new(Kind::Command, FINISH, "Saves what you did, to run again by name", "cmd:learned:"));
+            own.push(Item::new(Kind::Command, "Stop teaching without saving", "Command", "cmd:forgot"));
+        } else {
+            own.push(Item::new(Kind::Command, "Teach Orbit a routine", "Do it once, then run it by name", "cmd:teach"));
+        }
+        own.push(Item::new(Kind::Command, "Open a shared setup", "Choose an .orbit file", "cmd:setup"));
         let hint = "Type a name, then press Enter";
         own.push(Item::new(Kind::Command, "Save current layout as a workspace", hint, "cmd:save"));
-        own.push(Item::new(Kind::Command, "Open Orbit settings", "Command", "cmd:settings"));
+        own.push(Item::new(Kind::Command, "Orbit settings", "Orbit's own window: workspaces, themes, shortcut", "cmd:settings"));
         own.push(Item::new(Kind::Command, "Refresh search", "Look for new apps and files now", "cmd:rescan"));
         own.push(Item::new(Kind::Command, "Quit Orbit", "Command", "cmd:quit"));
 
@@ -107,11 +115,20 @@ impl Palette {
             .chain(ix.recent.iter())
             .chain(ix.roots.iter().flat_map(|r| r.items.iter()));
         self.hits = search::search(all, q, self.scope, &sh.usage, now_secs(), 40);
+        if self.scope != Scope::All && !q.is_empty() {
+            // Orbit's own commands belong to no filter, so none of them may hide a good match.
+            let commands = own.iter().filter(|i| i.kind == Kind::Command);
+            self.hits.extend(search::search(commands, q, Scope::All, &sh.usage, now_secs(), 3).into_iter().filter(|h| h.score > 700));
+        }
 
         let extra = |title: String, detail: &str, target: String| Hit { item: Item::new(Kind::Command, &title, detail, &target), score: 0, marks: vec![] };
         if self.scope == Scope::All || self.scope == Scope::Workspaces {
             if let Some(name) = q.get(..5).filter(|p| p.eq_ignore_ascii_case("save ")).map(|_| q[5..].trim()).filter(|n| !n.is_empty()) {
                 let exists = sh.workspaces.workspaces.iter().any(|w| w.name.eq_ignore_ascii_case(name));
+                if sh.teaching {
+                    self.hits.insert(0, extra(format!("Finish and save as \u{201c}{name}\u{201d}"), "Saves what you did, to run again by name", format!("cmd:learned:{name}")));
+                    return;
+                }
                 let detail = if exists { "Replaces the saved layout with the windows open now" } else { "Remembers the windows open now and where they are" };
                 self.hits.insert(0, extra(format!("Save layout as \u{201c}{name}\u{201d}"), detail, format!("cmd:save:{name}")));
             }
@@ -134,6 +151,10 @@ impl Palette {
             if q.is_empty() && sh.offer.is_some() {
                 self.hits.retain(|h| h.item.target() != "cmd:offer");
                 self.hits.insert(0, extra(OFFER.into(), "Reopens what was open and where", "cmd:offer".into()));
+            }
+            if q.is_empty() && sh.teaching {
+                self.hits.insert(0, extra("Stop teaching without saving".into(), "", "cmd:forgot".into()));
+                self.hits.insert(0, extra(FINISH.into(), "Saves what you did, to run again by name", "cmd:learned:".into()));
             }
         }
         if self.scope == Scope::All && sh.ai_ready() {
@@ -331,6 +352,13 @@ impl Palette {
             }
             if names.len() > 6 {
                 ui.p.text(&format!("and {} more", names.len() - 6), R::new(x + 26.0, y, r.w - 26.0, 20.0), 12.5, Weight::Regular, Align::Left, t.faint);
+                y += 24.0;
+            }
+            // Whatever still fits of what else it opens.
+            for item in ws.project.open.iter().take(((H - FOOT - 8.0 - y) / 24.0).max(0.0) as usize) {
+                ui.p.icon(crate::project::item_icon(item), x + 2.0, y + 2.0, 16.0, t.muted);
+                ui.p.text(orbit_core::project::label(item), R::new(x + 26.0, y, r.w - 26.0, 20.0), 12.5, Weight::Regular, Align::Left, t.muted);
+                y += 24.0;
             }
             ui.p.group(open, 0.0, 0.0);
         } else {
@@ -346,7 +374,7 @@ impl Palette {
         let mut x = 20.0;
         let mut key = |k: &str, what: &str| key_hint(ui, &mut x, y, k, what);
         match sel {
-            Some(Kind::Workspace) => key("Enter", "Restore"),
+            Some(Kind::Workspace) => key("Enter", if ws.is_some_and(|w| w.routine) { "Run" } else { "Restore" }),
             Some(Kind::Command) => key("Enter", "Run"),
             Some(_) => key("Enter", "Open"),
             None => {}
@@ -358,6 +386,22 @@ impl Palette {
         key("Esc", if self.query.is_empty() { "Close" } else { "Clear" });
         if let Some((done, total)) = sh.restoring {
             ui.p.text(&format!("Restoring {done} of {total}"), R::new(W - 220.0, y, 200.0, FOOT), 12.0, Weight::Medium, Align::Right, t.accent);
+        } else {
+            // The way to the rest of Orbit for anyone who does not know its shortcut.
+            let label = "Open Orbit";
+            let w = ui.p.g.measure(label, 12.0, Weight::Medium).ceil() + 40.0;
+            let r = R::new(W - w - 10.0, y + 5.0, w, FOOT - 10.0);
+            let over = ui.hovering(r);
+            if over {
+                ui.s.hand = true;
+                ui.p.fill(r, t.radius(6.0, r), t.raised);
+                if ui.i.released {
+                    acts.push(Action::Settings);
+                }
+            }
+            let c = if over { t.text } else { t.muted };
+            ui.p.icon(Icon::Settings, r.x + 9.0, r.y + 6.5, 15.0, c);
+            ui.p.text(label, R::new(r.x + 30.0, r.y, w - 34.0, r.h), 12.0, Weight::Medium, Align::Left, c);
         }
 
         if close {
@@ -542,11 +586,15 @@ impl Palette {
             acts.push(Action::Save(name.to_string()));
             return;
         }
+        if let Some(name) = target.strip_prefix("cmd:learned:") {
+            acts.push(Action::Learned(Some(name.to_string()).filter(|n| !n.is_empty())));
+            return;
+        }
         if let Some(at) = target.strip_prefix("cmd:go:").and_then(|t| t.parse().ok()) {
             acts.push(Action::GoTo(at));
             return;
         }
-        if target != "cmd:offer" && target != "cmd:undo" {
+        if target != "cmd:forgot" && target != "cmd:offer" && target != "cmd:undo" {
             acts.push(Action::Used(target.clone()));
         }
         acts.push(match target.as_str() {
@@ -556,6 +604,9 @@ impl Palette {
             "cmd:offer" => Action::RestoreOffer,
             "cmd:time" => Action::TimeMachine,
             "cmd:ai" => Action::AiPage,
+            "cmd:teach" => Action::Teach,
+            "cmd:forgot" => Action::Forgot,
+            "cmd:setup" => Action::PickSetup,
             "cmd:quit" => Action::Quit,
             t => match t.strip_prefix("ws:") {
                 Some(i) => Action::Restore(i.to_string()),
@@ -594,16 +645,28 @@ fn draw_icon(ui: &Ui, sh: &Shared, item: &Item, r: R) {
     let t = ui.t;
     let glyph = |i: Icon, c: Col| ui.p.icon(i, r.x + 2.0, r.y + 2.0, r.w - 4.0, c);
     match item.kind {
-        Kind::Workspace => glyph(Icon::Workspace, t.accent),
+        Kind::Workspace => {
+            let target = item.target();
+            let routine = sh.workspaces.workspaces.iter().any(|w| w.routine && target.strip_prefix("ws:") == Some(&w.id));
+            glyph(if routine { Icon::Record } else { Icon::Workspace }, t.accent)
+        }
         Kind::Site => glyph(Icon::Globe, t.muted),
         Kind::Command => {
             let target = item.target();
+            // Orbit's own icon tells its settings apart from the Settings app of Windows.
+            let me = (target == "cmd:settings").then(|| std::env::current_exe().ok()).flatten().map(|p| p.to_string_lossy().to_string());
+            if let Some((key, px)) = me.and_then(|k| sh.icons.get(&k).map(|px| (k, px))) {
+                return ui.p.image(&key, &px, r, 1.0);
+            }
             glyph(
                 match target.as_str() {
                     "cmd:settings" => Icon::Settings,
                     "cmd:quit" => Icon::Power,
                     "cmd:rescan" => Icon::Refresh,
                     "cmd:undo" => Icon::Undo,
+                    "cmd:forgot" => Icon::X,
+                    "cmd:setup" => Icon::Download,
+                    t if t == "cmd:teach" || t.starts_with("cmd:learned:") => Icon::Record,
                     t if t == "cmd:ai" || t.starts_with("cmd:ask:") => Icon::Sparkles,
                     t if t == "cmd:time" || t == "cmd:offer" || t.starts_with("cmd:go:") => Icon::History,
                     _ => Icon::Save,

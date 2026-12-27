@@ -64,6 +64,7 @@ pub fn remove(hwnd: HWND) {
 pub enum Choice {
     Palette,
     Save,
+    Finish,
     Settings,
     Quit,
     Workspace(usize),
@@ -86,14 +87,18 @@ pub fn dark_menus(dark: bool) {
     }
 }
 
-pub fn menu(hwnd: HWND, workspaces: &[Workspace], hotkey: &str) -> Option<Choice> {
+pub fn menu(hwnd: HWND, workspaces: &[Workspace], hotkey: &str, teaching: bool) -> Option<Choice> {
     unsafe {
         let m = CreatePopupMenu().ok()?;
         let esc = |s: &str| h(&s.replace('&', "&&"));
         let _ = AppendMenuW(m, MF_STRING, 1, &h(&format!("Search\t{hotkey}")));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        if teaching {
+            let _ = AppendMenuW(m, MF_STRING, 5, w!("Finish the routine"));
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        }
         for (i, ws) in workspaces.iter().take(12).enumerate() {
-            let _ = AppendMenuW(m, MF_STRING, 100 + i, &esc(&format!("Restore {}", ws.name)));
+            let _ = AppendMenuW(m, MF_STRING, 100 + i, &esc(&format!("{} {}", if ws.routine { "Run" } else { "Restore" }, ws.name)));
         }
         let _ = AppendMenuW(m, MF_STRING, 2, w!("Save current layout"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
@@ -112,6 +117,7 @@ pub fn menu(hwnd: HWND, workspaces: &[Workspace], hotkey: &str) -> Option<Choice
             2 => Some(Choice::Save),
             3 => Some(Choice::Settings),
             4 => Some(Choice::Quit),
+            5 => Some(Choice::Finish),
             i if i >= 100 => Some(Choice::Workspace(i as usize - 100)),
             _ => None,
         }

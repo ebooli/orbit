@@ -73,6 +73,7 @@ icons! {
     Check = "check", X = "x", Palette = "palette", Sliders = "sliders-horizontal", Refresh = "refresh-cw",
     Power = "power", Alert = "triangle-alert", Undo = "undo-2", FolderOpen = "folder-open", Save = "save", History = "history", Zap = "zap", Monitor = "monitor",
     Sparkles = "sparkles", Key = "key-round", Minimize = "minimize-2",
+    Sound = "volume-2", Image = "image", Share = "share-2", Download = "download", Record = "circle-dot", FilePlus = "file-plus",
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

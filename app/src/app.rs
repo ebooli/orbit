@@ -9,7 +9,8 @@ use crate::tray::{self, WM_TRAY};
 use crate::ui::*;
 use crate::util::*;
 use crate::recorder::{self, Ask, Got};
-use crate::{look, shell, wm};
+use crate::shell::Pick;
+use crate::{desktop, look, shell, wm};
 use orbit_core::ai::{looks_like_key, question, Context, Reply};
 use orbit_core::config::{Mode, Settings, Style};
 use orbit_core::hotkey::Hotkey;
@@ -17,7 +18,9 @@ use orbit_core::model::*;
 use orbit_core::search::Usage;
 use orbit_core::history::Snapshot;
 use orbit_core::matching::same_app;
-use orbit_core::store;
+use orbit_core::project::{label, Project, Sound};
+use orbit_core::teach::{self, Seen};
+use orbit_core::{share, store};
 use orbit_core::triggers::{MonitorWatch, Trigger, TriggerFile, When};
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
@@ -93,6 +96,20 @@ pub enum Action {
     MinimizeOthers(String, bool),
     RemoveWindow(String, usize),
     AddFolder,
+    /// Choose something for a project with a Windows dialog.
+    Pick(String, Pick),
+    /// A project was edited in place.
+    ProjectChanged(String),
+    LoadProject,
+    UseWallpaper(String),
+    Share(String),
+    PickSetup,
+    AddShared,
+    DropShared,
+    OpensSetups(bool),
+    Teach,
+    Learned(Option<String>),
+    Forgot,
     RemoveFolder(usize),
     RemoveSite(usize),
     SettingsChanged,
@@ -140,6 +157,13 @@ pub struct Shared {
     pub ai_key: bool,
     /// The outcome of the last thing done with the API key.
     pub ai_note: Option<Result<String, String>>,
+    /// Output devices, loaded while a project is being edited.
+    pub sounds: Vec<Sound>,
+    /// A setup from someone else, waiting for a yes.
+    pub shared: Option<Workspace>,
+    /// Orbit is watching a routine being shown.
+    pub teaching: bool,
+    pub opens_setups: bool,
 }
 
 impl Shared {
@@ -190,6 +214,12 @@ enum Job {
     Answer(u32, serde_json::Value, Context, Result<Reply, String>),
     Checked(Result<(), String>),
     Folder(String),
+    Picked(String, Pick, String),
+    Saved(Result<String, String>),
+    Setup(Result<Workspace, String>),
+    Sounds(Vec<Sound>),
+    Watching(Lesson),
+    Learned(Workspace, String),
     Failed(String, String),
 }
 
@@ -201,6 +231,14 @@ enum How {
     Back,
     /// Started by a trigger, with the process to wait for before putting things back.
     Trigger(Option<(u32, AppRef)>),
+}
+
+/// How things were when a routine began.
+struct Lesson {
+    began: std::time::SystemTime,
+    windows: Vec<Seen>,
+    /// What was opened through Orbit since.
+    opened: Vec<String>,
 }
 
 struct Pending {
@@ -256,6 +294,9 @@ pub struct App {
     asked: u32,
     /// Steps still to run. Restores take time, so each waits for the one before.
     todo: VecDeque<Do>,
+    lesson: Option<Lesson>,
+    /// From the time machine, or from what is open when that is off.
+    apps_in_use: Vec<AppRef>,
     save_due: bool,
     snap_waiting: bool,
     last_snap: Option<Instant>,
@@ -399,6 +440,38 @@ fn set_backdrop(hwnd: HWND, on: bool, kind: DWM_SYSTEMBACKDROP_TYPE) -> bool {
     unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins).is_ok() && ok }
 }
 
+/// Applies the wallpaper and sound of a project and notes in `old` what they replace.
+fn surroundings(p: &Project, old: &mut Project, dir: &std::path::Path) -> Vec<String> {
+    let mut trouble = Vec::new();
+    if let Some(new) = p.wallpaper.as_ref() {
+        let now = desktop::wallpaper();
+        if now.as_ref().is_none_or(|n| !n.eq_ignore_ascii_case(new)) {
+            if !std::path::Path::new(new).is_file() {
+                trouble.push(format!("The wallpaper {} is no longer there.", label(new)));
+            } else {
+                let kept = desktop::keep_wallpaper(dir);
+                match desktop::set_wallpaper(new) {
+                    Ok(()) => old.wallpaper = kept,
+                    Err(e) => trouble.push(format!("The wallpaper could not be changed: {}", e.message())),
+                }
+            }
+        }
+    }
+    if let Some(new) = p.sound.as_ref() {
+        let now = desktop::sound();
+        if now.as_ref().is_none_or(|n| n.id != new.id) {
+            if !desktop::sounds().iter().any(|s| s.id == new.id) {
+                trouble.push(format!("{} is not connected, so the sound output stayed the same.", new.name));
+            } else if desktop::set_sound(&new.id).is_ok() {
+                old.sound = now;
+            } else {
+                trouble.push("Windows did not let Orbit change the sound output.".into());
+            }
+        }
+    }
+    trouble
+}
+
 impl App {
     fn view(&mut self, w: Which) -> &mut View {
         match w {
@@ -507,12 +580,18 @@ impl App {
     fn tip(&self) -> String {
         match self.sh.restoring {
             Some((d, n)) => format!("Orbit: restoring {d} of {n}"),
+            None if self.sh.teaching => "Orbit: learning a routine".into(),
             None if self.sh.hotkey_ok => format!("Orbit ({})", self.sh.settings.hotkey),
             None => "Orbit".into(),
         }
     }
 
     fn show_palette(&mut self, query: Option<&str>) {
+        if !self.sh.settings.time_machine {
+            let installed = self.sh.indexer.get().installed.clone();
+            self.work(move || Some(Job::History(Got::Apps(wm::running_apps(&installed)))));
+        }
+        self.familiar();
         unsafe {
             let _ = KillTimer(Some(self.main), TIMER_TRIM);
             let front = GetForegroundWindow();
@@ -604,6 +683,7 @@ impl App {
             let _ = SetForegroundWindow(h);
         }
         self.sh.autostart = autostart_enabled();
+        self.sh.opens_setups = desktop::opens_setups();
     }
 
     fn close_settings(&mut self) {
@@ -724,14 +804,22 @@ impl App {
         let installed = self.sh.indexer.get().installed.clone();
         self.sh.restoring = Some((0, ws.windows.len()));
         self.sh.restoring_id = Some(ws.id.clone()).filter(|i| !i.is_empty());
-        let (tx, main) = (self.tx.clone(), self.main.0 as isize);
+        let (tx, main, dir) = (self.tx.clone(), self.main.0 as isize, self.dir.clone());
+        let mut old = Project::default();
+        if let Some(accent) = ws.project.accent.clone().filter(|a| !a.eq_ignore_ascii_case(&self.sh.settings.accent)) {
+            old.accent = Some(std::mem::replace(&mut self.sh.settings.accent, accent));
+            self.act(Action::AppearanceChanged);
+        }
         std::thread::spawn(move || {
             com_init();
-            let before = wm::capture(&installed);
-            let report = wm::restore(&ws, &installed, opt, &|d, t| {
+            let mut before = wm::capture(&installed);
+            let trouble = surroundings(&ws.project, &mut old, &dir);
+            before.project = old;
+            let mut report = wm::restore(&ws, &installed, opt, &|d, t| {
                 let _ = tx.send(Job::Progress(d, t));
                 wake(main);
             });
+            report.trouble.extend(trouble);
             let _ = tx.send(Job::Restored(report, before, how));
             wake(main);
         });
@@ -882,6 +970,100 @@ impl App {
         }
     }
 
+    /// Runs something slow away from the window, then handles its result there.
+    fn work(&self, f: impl FnOnce() -> Option<Job> + Send + 'static) {
+        let (tx, main) = (self.tx.clone(), self.main.0 as isize);
+        std::thread::spawn(move || {
+            com_init();
+            if let Some(j) = f() {
+                let _ = tx.send(j);
+                wake(main);
+            }
+        });
+    }
+
+    fn read_setup(&mut self, path: String) {
+        self.work(move || {
+            let read = || -> Result<Workspace, String> {
+                let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+                let bytes = if size > 1 << 20 { Vec::new() } else { std::fs::read(&path).map_err(|e| e.to_string())? };
+                share::import(&bytes)
+            };
+            Some(Job::Setup(read()))
+        });
+    }
+
+    /// Ranks the apps that are used most, for the suggestions in an empty search.
+    fn familiar(&mut self) {
+        let ix = self.sh.indexer.get();
+        let mut map = std::collections::HashMap::new();
+        let saved = self.sh.workspaces.workspaces.iter().flat_map(|w| &w.windows).map(|w| &w.app);
+        for app in self.apps_in_use.iter().chain(saved) {
+            if let Some(i) = shell::installed(app, &ix.installed) {
+                let next = (100 - map.len() as i32 * 6).max(10);
+                map.entry(i.target()).or_insert(next);
+            }
+        }
+        self.sh.usage.familiar = map;
+    }
+
+    fn teach(&mut self) {
+        self.hide_palette(true);
+        if self.sh.teaching {
+            return;
+        }
+        self.sh.teaching = true;
+        tray::set_tip(self.main, &self.tip());
+        let text = "Open apps, files and websites, and put windows where they belong. Then open Orbit and choose Finish.";
+        tray::notify(self.main, "Show Orbit what to do", text);
+        let installed = self.sh.indexer.get().installed.clone();
+        self.work(move || {
+            // The palette is still on its way out, and the clock on files is coarse.
+            let began = std::time::SystemTime::now() - Duration::from_secs(1);
+            Some(Job::Watching(Lesson { began, windows: wm::capture_seen(&installed).1, opened: Vec::new() }))
+        });
+    }
+
+    fn stop_teaching(&mut self) -> Option<Lesson> {
+        self.sh.teaching = false;
+        tray::set_tip(self.main, &self.tip());
+        self.lesson.take()
+    }
+
+    fn learned(&mut self, name: Option<String>) {
+        let Some(l) = self.stop_teaching() else { return };
+        // Shown right away, while Windows still lets Orbit come to the front.
+        self.hide_palette(false);
+        self.show_settings(Some(Page::Workspaces));
+        let taken = |n: &str| self.sh.workspaces.workspaces.iter().any(|w| w.name.eq_ignore_ascii_case(n));
+        let name = name.unwrap_or_else(|| (1..).map(|n| format!("Routine {n}")).find(|n| !taken(n)).unwrap_or_default());
+        let installed = self.sh.indexer.get().installed.clone();
+        self.work(move || {
+            let (monitors, now) = wm::capture_seen(&installed);
+            // Opening a document also lists its folder as recent, which nobody asked to have opened.
+            let recent: Vec<String> = shell::recent_since(l.began, 20).into_iter().rev().filter(|p| !p.is_dir()).map(|p| p.to_string_lossy().into()).collect();
+            Some(Job::Learned(teach::routine(&l.windows, &now, monitors, &l.opened, &recent), name))
+        });
+    }
+
+    fn keep_routine(&mut self, mut ws: Workspace, name: String) {
+        if ws.windows.is_empty() && ws.project.is_empty() {
+            self.toast("Nothing to remember", vec!["No app, file or window changed while Orbit was watching.".into()], None);
+            return;
+        }
+        ws.name = name;
+        ws.saved_at = now_secs();
+        let list = &mut self.sh.workspaces.workspaces;
+        ws.id = match list.iter().position(|w| w.routine && w.name.eq_ignore_ascii_case(&ws.name)) {
+            Some(n) => list.remove(n).id,
+            None => Self::new_id(),
+        };
+        self.settings.review(&ws, &mut self.settings_view.ui);
+        list.insert(0, ws);
+        self.save_workspaces();
+        self.act(Action::LoadProject);
+    }
+
     fn timer(&self, id: usize, after: Duration) {
         unsafe { SetTimer(Some(self.main), id, after.as_millis() as u32, None) };
     }
@@ -964,6 +1146,10 @@ impl App {
                     self.sh.history = Some(Rc::new(v));
                 }
             }
+            Got::Apps(v) => {
+                self.apps_in_use = v;
+                self.familiar();
+            }
             Got::Moment(_, Some(s)) => self.act(Action::RestoreSnapshot(Box::new(s))),
             Got::Moment(t, None) => {
                 self.todo.clear();
@@ -991,6 +1177,9 @@ impl App {
                 self.show_settings(None);
             }
             Action::Open(t) => {
+                if let Some(l) = &mut self.lesson {
+                    l.opened.push(t.clone());
+                }
                 let tx = self.tx.clone();
                 let main = self.main.0 as isize;
                 unsafe {
@@ -1029,6 +1218,7 @@ impl App {
                     Some(old) => {
                         ws.id = old.id.clone();
                         ws.minimize_others = old.minimize_others;
+                        ws.project = std::mem::take(&mut old.project);
                         *old = ws.clone();
                     }
                     None => {
@@ -1051,7 +1241,7 @@ impl App {
                         self.toast("Nothing to save", vec!["Open the windows you want to remember first.".into()], None);
                         return;
                     }
-                    *old = Workspace { id: old.id.clone(), name: old.name.clone(), minimize_others: old.minimize_others, ..new };
+                    *old = Workspace { id: old.id.clone(), name: old.name.clone(), minimize_others: old.minimize_others, project: old.project.clone(), ..new };
                     let text = format!("Updated {}", old.name);
                     self.settings_view.ui.set_anim(id(&format!("card{i}")), 0.0);
                     self.save_workspaces();
@@ -1177,8 +1367,10 @@ impl App {
             }
             Action::RemoveWindow(i, k) => {
                 if let Some(n) = self.find(&i) {
-                    let list = &mut self.sh.workspaces.workspaces[n].windows;
-                    if k < list.len() && list.len() > 1 {
+                    let ws = &mut self.sh.workspaces.workspaces[n];
+                    let last = ws.windows.len() == 1 && ws.project.open.is_empty();
+                    let list = &mut ws.windows;
+                    if k < list.len() && !last {
                         list.remove(k);
                         self.save_workspaces();
                     } else {
@@ -1187,15 +1379,78 @@ impl App {
                 }
             }
             Action::AddFolder => {
-                let (tx, main, owner) = (self.tx.clone(), self.main.0 as isize, self.settings_view.hwnd.0 as isize);
-                // On its own thread, so that the rest of Orbit keeps working behind the dialog.
-                std::thread::spawn(move || {
-                    com_init();
-                    if let Some(f) = shell::pick_folder(Some(HWND(owner as _))) {
-                        let _ = tx.send(Job::Folder(f));
-                        wake(main);
-                    }
+                let owner = self.settings_view.hwnd.0 as isize;
+                // Away from this thread, so that the rest of Orbit keeps working behind the dialog.
+                self.work(move || shell::pick(Some(HWND(owner as _)), Pick::Folder, w!("Choose a folder to search")).map(Job::Folder));
+            }
+            Action::Pick(i, what) => {
+                let owner = self.settings_view.hwnd.0 as isize;
+                self.work(move || {
+                    let title = match what {
+                        Pick::Folder => w!("Choose a folder to open"),
+                        Pick::Picture => w!("Choose a wallpaper"),
+                        _ => w!("Choose a file to open"),
+                    };
+                    shell::pick(Some(HWND(owner as _)), what, title).map(|p| Job::Picked(i, what, p))
                 });
+            }
+            Action::ProjectChanged(i) => {
+                if self.find(&i).is_some() {
+                    self.save_workspaces();
+                }
+            }
+            Action::LoadProject => self.work(|| Some(Job::Sounds(desktop::sounds()))),
+            Action::UseWallpaper(i) => match (self.find(&i), desktop::keep_wallpaper(&self.dir)) {
+                (Some(n), Some(p)) => {
+                    // A project needs its own copy, because the shared one is replaced now and then.
+                    let own = self.dir.join(format!("wallpaper-{i}.jpg"));
+                    let p = if std::path::Path::new(&p).starts_with(&self.dir) && std::fs::copy(&p, &own).is_ok() { own.to_string_lossy().into() } else { p };
+                    self.sh.workspaces.workspaces[n].project.wallpaper = Some(p);
+                    self.save_workspaces();
+                }
+                _ => self.toast("No wallpaper to use", vec!["The desktop shows a plain color now. Choose a picture instead.".into()], None),
+            },
+            Action::Share(i) => {
+                if let Some(ws) = self.find(&i).map(|n| self.sh.workspaces.workspaces[n].clone()) {
+                    let owner = self.settings_view.hwnd.0 as isize;
+                    self.work(move || {
+                        let path = shell::pick_save(Some(HWND(owner as _)), &share::suggested_name(&ws))?;
+                        let name = label(&path).to_string();
+                        Some(Job::Saved(std::fs::write(&path, share::export(&ws)).map(|_| name).map_err(|e| e.to_string())))
+                    });
+                }
+            }
+            Action::PickSetup => {
+                let owner = self.settings_view.hwnd.0 as isize;
+                let picked = |p: String| Job::Picked(String::new(), Pick::Setup, p);
+                self.work(move || shell::pick(Some(HWND(owner as _)), Pick::Setup, w!("Choose a setup")).map(picked));
+            }
+            Action::AddShared => {
+                if let Some(mut ws) = self.sh.shared.take() {
+                    let taken = |n: &str| self.sh.workspaces.workspaces.iter().any(|w| w.name.eq_ignore_ascii_case(n));
+                    if taken(&ws.name) {
+                        ws.name = (2..).map(|n| format!("{} {n}", ws.name)).find(|n| !taken(n)).unwrap_or_default();
+                    }
+                    ws.id = Self::new_id();
+                    ws.saved_at = now_secs();
+                    let text = format!("Added {}", ws.name);
+                    self.sh.workspaces.workspaces.insert(0, ws);
+                    self.save_workspaces();
+                    self.toast(&text, vec![], None);
+                }
+            }
+            Action::DropShared => self.sh.shared = None,
+            Action::OpensSetups(on) => {
+                if !desktop::set_opens_setups(on) {
+                    self.toast("The file type could not be changed", vec!["Windows refused the change.".into()], None);
+                }
+                self.sh.opens_setups = desktop::opens_setups();
+            }
+            Action::Teach => self.teach(),
+            Action::Learned(name) => self.learned(name),
+            Action::Forgot => {
+                self.hide_palette(true);
+                self.stop_teaching();
             }
             Action::RemoveFolder(i) => {
                 if let Some(f) = self.sh.settings.folders.as_mut().filter(|f| i < f.len()) {
@@ -1251,12 +1506,19 @@ impl App {
             "quit" => self.quit = true,
             "undo" => self.act(Action::UndoRestore),
             "background" => {}
+            "import" if !rest.is_empty() => {
+                self.show_settings(Some(Page::Workspaces));
+                self.read_setup(rest.into());
+            }
+            "teach" => self.teach(),
+            "learned" => self.learned(Some(rest.trim().to_string()).filter(|r| !r.is_empty())),
             "save" if !rest.is_empty() => self.act(Action::Save(rest.into())),
             "restore" => match self.sh.workspaces.workspaces.iter().find(|w| w.name.eq_ignore_ascii_case(rest)).map(|w| w.id.clone()) {
                 Some(i) => self.act(Action::Restore(i)),
                 None => self.toast("Workspace not found", vec![format!("There is no workspace called {rest}.")], None),
             },
-            _ => self.show_palette(None),
+            "palette" => self.show_palette(None),
+            _ => self.show_settings(None),
         }
     }
 
@@ -1333,9 +1595,10 @@ impl App {
             }
             Ev::Tray(m) => match m {
                 WM_LBUTTONUP | NIN_BALLOONUSERCLICK => self.show_palette(None),
-                WM_CONTEXTMENU => match tray::menu(self.main, &self.sh.workspaces.workspaces, &self.sh.settings.hotkey) {
+                WM_CONTEXTMENU => match tray::menu(self.main, &self.sh.workspaces.workspaces, &self.sh.settings.hotkey, self.sh.teaching) {
                     Some(tray::Choice::Palette) => self.show_palette(None),
                     Some(tray::Choice::Save) => self.show_palette(Some("save ")),
+                    Some(tray::Choice::Finish) => self.learned(None),
                     Some(tray::Choice::Settings) => self.show_settings(None),
                     Some(tray::Choice::Quit) => self.quit = true,
                     Some(tray::Choice::Workspace(i)) => {
@@ -1434,6 +1697,29 @@ impl App {
                         self.act(Action::SettingsChanged);
                     }
                 }
+                Job::Picked(_, Pick::Setup, p) => self.read_setup(p),
+                Job::Picked(i, what, p) => {
+                    if let Some(n) = self.find(&i) {
+                        let project = &mut self.sh.workspaces.workspaces[n].project;
+                        if what == Pick::Picture {
+                            project.wallpaper = Some(p);
+                        } else {
+                            project.add(&p);
+                        }
+                        self.save_workspaces();
+                    }
+                }
+                Job::Saved(Ok(name)) => self.toast(&format!("Saved {name}, ready to send"), vec![], None),
+                Job::Saved(Err(e)) => self.toast("The setup could not be saved", vec![e], None),
+                Job::Setup(Ok(mut ws)) => {
+                    shell::find_apps(&mut ws, &self.sh.indexer.get().installed);
+                    self.sh.shared = Some(ws);
+                    self.show_settings(Some(Page::Workspaces));
+                }
+                Job::Setup(Err(e)) => self.toast("This setup could not be opened", vec![e], None),
+                Job::Sounds(s) => self.sh.sounds = s,
+                Job::Watching(l) => self.lesson = self.sh.teaching.then_some(l),
+                Job::Learned(ws, name) => self.keep_routine(ws, name),
                 Job::Failed(title, why) => self.toast(&title, vec![why], None),
             }
         }
@@ -1455,6 +1741,7 @@ impl App {
             self.settings_view.surface = None;
             self.sh.history = None;
             self.sh.running = Vec::new();
+            self.sh.sounds = Vec::new();
         }
         if !self.palette_view.visible && !self.settings_view.visible {
             self.sh.icons.clear();
@@ -1605,17 +1892,28 @@ fn first_run_folders() -> Vec<String> {
         .collect()
 }
 
+/// The copy of Orbit that reads the file may have another current folder.
+fn full_path(p: &str) -> String {
+    std::path::absolute(p).map_or_else(|_| p.into(), |p| p.to_string_lossy().into())
+}
+
 /// Turns command-line arguments into one of the commands `App::command` understands.
 pub fn parse_command(args: &[String]) -> String {
     let rest = args.get(1..).unwrap_or_default().join(" ");
     match args.first().map(String::as_str) {
-        Some("--settings") => "settings".into(),
+        Some("--palette") => "palette".into(),
         Some("--quit") => "quit".into(),
         Some("--background") => "background".into(),
         Some("--undo") => "undo".into(),
+        Some("--import") => format!("import\n{}", full_path(&rest)),
+        Some("--teach") => "teach".into(),
+        Some("--learned") => format!("learned\n{rest}"),
+        // Dropping a setup on the program, or choosing it under "Open with".
+        Some(p) if args.len() == 1 && p.to_lowercase().ends_with(".orbit") => format!("import\n{}", full_path(p)),
         Some("--save") => format!("save\n{rest}"),
         Some("--restore") => format!("restore\n{rest}"),
-        _ => "palette".into(),
+        // Starting Orbit by hand means wanting to see it.
+        _ => "settings".into(),
     }
 }
 
@@ -1726,6 +2024,10 @@ pub fn run(args: &[String]) -> windows::core::Result<()> {
                 undo: None,
                 ai_key: ai::has_key(&dir),
                 ai_note: None,
+                sounds: Vec::new(),
+                shared: None,
+                teaching: false,
+                opens_setups: false,
             },
             palette_view: View::new(),
             settings_view: View::new(),
@@ -1740,6 +2042,8 @@ pub fn run(args: &[String]) -> windows::core::Result<()> {
             chat: Vec::new(),
             asked: 0,
             todo: VecDeque::new(),
+            lesson: None,
+            apps_in_use: Vec::new(),
             save_due: false,
             snap_waiting: false,
             last_snap: None,
@@ -1773,7 +2077,7 @@ pub fn run(args: &[String]) -> windows::core::Result<()> {
             let (from, to) = if from == EVENT_SYSTEM_FOREGROUND && is_wine() { (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW) } else { (from, to) };
             SetWinEventHook(from, to, None, Some(window_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
-        push(Ev::Command(if first_run && command != "background" { "settings".into() } else { command }));
+        push(Ev::Command(command));
 
         let mut msg = MSG::default();
         'run: loop {
