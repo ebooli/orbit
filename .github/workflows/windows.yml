@@ -1,0 +1,38 @@
+name: Windows
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      # Link the C runtime in, so the program needs nothing installed.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v6
+      - name: Logic tests
+        run: cargo test -p orbit-core
+      - name: Build
+        run: cargo build --profile quick -p orbit --bins --examples
+      - name: Window tests on a real desktop
+        run: cargo test --profile quick -p orbit --test windows -- --test-threads=1 --nocapture
+      - name: Whole session, keyboard only
+        run: cargo test --profile quick -p orbit --test end_to_end -- --nocapture
+      - name: Search speed
+        run: cargo run --release -p orbit-core --example bench
+      - name: Release build
+        run: cargo build --release -p orbit
+      - name: Pictures of the program
+        if: always()
+        run: ./tools/pictures.ps1 -Exe target/release/orbit.exe -Out pictures
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: orbit
+          path: |
+            target/release/orbit.exe
+            pictures/
